@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Timer, 
@@ -16,6 +16,7 @@ import {
   RotateCcw, 
   Mic, 
   ChevronRight, 
+  ChevronLeft,
   Flame, 
   CheckCircle2, 
   Clock, 
@@ -29,9 +30,10 @@ import {
   GanttChartSquare,
   Moon,
   User,
-  Palette
+  Palette,
+  Sun
 } from 'lucide-react';
-import { BarChart, Bar, XAxis, ResponsiveContainer, Cell } from 'recharts';
+import { BarChart, Bar, XAxis, ResponsiveContainer, Cell, LabelList } from 'recharts';
 
 // --- Types ---
 type View = 'TIMER' | 'HISTORY' | 'STATS' | 'GRADE_SELECT' | 'SUBJECT_SELECT' | 'USER_REGISTRATION';
@@ -43,6 +45,7 @@ interface HistoryItem {
   topic: string;
   time: string;
   date: string;
+  fullDate: string;
   timestamp: string;
   color: string;
 }
@@ -52,26 +55,11 @@ interface UserProfile {
 }
 
 // --- Mock Data ---
-const HISTORY_DATA: HistoryItem[] = [
-  { id: '1', questionNumber: 42, subject: 'Matematik', topic: 'Türev', time: '02:45', date: '24 Ekim', timestamp: '09:15', color: 'blue' },
-  { id: '2', questionNumber: 41, subject: 'Matematik', topic: 'Türev', time: '05:12', date: '24 Ekim', timestamp: '08:42', color: 'purple' },
-  { id: '3', questionNumber: 38, subject: 'Fizik', topic: 'Dinamik', time: '12:30', date: '23 Ekim', timestamp: '16:20', color: 'slate' },
-  { id: '4', questionNumber: 37, subject: 'Fizik', topic: 'Dinamik', time: '08:15', date: '23 Ekim', timestamp: '15:55', color: 'slate' },
-];
-
-const WEEKLY_STATS = [
-  { day: 'P', value: 40 },
-  { day: 'S', value: 65 },
-  { day: 'Ç', value: 85 },
-  { day: 'P', value: 100 },
-  { day: 'C', value: 50 },
-  { day: 'C', value: 30 },
-  { day: 'P', value: 75 },
-];
+const HISTORY_DATA: HistoryItem[] = [];
 
 // --- Components ---
 
-const ViewContainer = ({ children }: { children: React.ReactNode }) => (
+const ViewContainer = ({ children, isDarkMode }: { children: React.ReactNode, isDarkMode: boolean }) => (
   <motion.div
     initial={{ opacity: 0, y: 10 }}
     animate={{ opacity: 1, y: 0 }}
@@ -88,10 +76,16 @@ export default function App() {
     return saved ? JSON.parse(saved) : null;
   });
   
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    const saved = localStorage.getItem('studyflow_darkmode');
+    return saved === 'true';
+  });
+
   const [dailyGoal, setDailyGoal] = useState<number>(() => {
     const saved = localStorage.getItem('studyflow_goal');
     return saved ? parseInt(saved, 10) : 20;
   });
+  const [showMaxTime, setShowMaxTime] = useState(false);
 
   const [selectedGrade, setSelectedGrade] = useState<number | null>(() => {
     const saved = localStorage.getItem('studyflow_grade');
@@ -111,22 +105,98 @@ export default function App() {
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
   const [isGoalModalOpen, setIsGoalModalOpen] = useState(false);
   const [tempGoal, setTempGoal] = useState(dailyGoal);
+
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragMoved, setDragMoved] = useState(false);
+  const [startX, setStartX] = useState(0);
+  const [scrollLeftState, setScrollLeftState] = useState(0);
+
+  // --- Persistence ---
+  const saveStats = (history: HistoryItem[]) => {
+    localStorage.setItem('studyflow_history', JSON.stringify(history));
+  };
+
+  // --- Stats Data ---
+
+  const getSubjectWeeklyData = (subject: string) => {
+    const today = new Date();
+    const days = ['Paz', 'Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt'];
+    
+    // Create last 7 days map
+    const weeklyData = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date();
+      d.setDate(today.getDate() - i);
+      weeklyData.push({ 
+        day: days[d.getDay()], 
+        dateStr: d.toLocaleDateString('tr-TR'),
+        questions: 0 
+      });
+    }
+
+    if (subject === 'Hepsi') {
+      historyList.forEach(item => {
+        const itemDate = item.fullDate || '';
+        const dataIndex = weeklyData.findIndex(d => d.dateStr === itemDate);
+        if (dataIndex !== -1) {
+          weeklyData[dataIndex].questions += item.questionNumber;
+        }
+      });
+    } else {
+      historyList.filter(item => item.subject === subject).forEach(item => {
+        const itemDate = item.fullDate || '';
+        const dataIndex = weeklyData.findIndex(d => d.dateStr === itemDate);
+        if (dataIndex !== -1) {
+          weeklyData[dataIndex].questions += item.questionNumber;
+        }
+      });
+    }
+
+    return weeklyData.map(({ day, questions }) => ({ day, questions }));
+  };
+
+  const [activeStatSubject, setActiveStatSubject] = useState<string | null>('Hepsi');
+
+  useEffect(() => {
+    if (selectedGrade && !activeStatSubject) {
+      setActiveStatSubject('Hepsi');
+    }
+  }, [selectedGrade, activeStatSubject]);
   const [registrationName, setRegistrationName] = useState('');
   const [time, setTime] = useState(0);
   const [isActive, setIsActive] = useState(false);
-  const [laps, setLaps] = useState<number[]>([]);
+  const [laps, setLaps] = useState<Array<{ time: number, subject: string }>>([]);
   
-  // Ref to store latest state for voice commands
-  const stateRef = React.useRef({ isActive, time, laps });
+  // Refs
+  const startTimeRef = useRef<number>(0);
+  const stateRef = useRef({ isActive, time, laps, selectedSubject });
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    stateRef.current = { isActive, time, laps };
-  }, [isActive, time, laps]);
+    stateRef.current = { isActive, time, laps, selectedSubject };
+  }, [isActive, time, laps, selectedSubject]);
+
+  useEffect(() => {
+    localStorage.setItem('studyflow_darkmode', isDarkMode.toString());
+  }, [isDarkMode]);
   
   // Dynamic stats state
-  const [historyList, setHistoryList] = useState<HistoryItem[]>(HISTORY_DATA);
-  const [totalSolved, setTotalSolved] = useState(142 + 98); // Initial mock total
-  const [totalTimeMs, setTotalTimeMs] = useState(260 * 60000); // Initial 4h 20m in ms
+  const [historyList, setHistoryList] = useState<HistoryItem[]>(() => {
+    const saved = localStorage.getItem('studyflow_history');
+    return saved ? JSON.parse(saved) : HISTORY_DATA;
+  });
+
+  // Persistence effect
+  useEffect(() => {
+    localStorage.setItem('studyflow_history', JSON.stringify(historyList));
+  }, [historyList]);
+  
+  const totalSolved = historyList.reduce((acc, curr) => acc + curr.questionNumber, 0);
+  
+  const totalTimeMs = historyList.reduce((acc, curr) => {
+    const [m, s] = curr.time.split(':').map(Number);
+    return acc + (m * 60 + s) * 1000;
+  }, 0);
 
   // Dynamic Subjects List based on Grade
   const getSubjects = () => {
@@ -172,33 +242,54 @@ export default function App() {
       recognition = new SpeechRecognition();
       recognition.lang = 'tr-TR';
       recognition.continuous = true;
-      recognition.interimResults = false;
+      recognition.interimResults = true;
 
       recognition.onresult = (event: any) => {
-        const transcript = event.results[event.results.length - 1][0].transcript.toLowerCase().trim();
-        console.log("Voice Command:", transcript);
+        let transcript = '';
+        for (let i = event.resultIndex; i < event.results.length; ++i) {
+          transcript += event.results[i][0].transcript;
+        }
+        transcript = transcript.toLowerCase().trim();
         
         if (transcript.includes('başla')) {
           setIsActive(true);
         } else if (transcript.includes('dur')) {
-          // Use functional update or reach into ref for handleToggle logic
           setIsActive(false);
           setLaps(prev => {
             const currentTime = stateRef.current.time;
-            if (currentTime > 0) return [currentTime, ...prev];
+            if (currentTime > 0) return [{ time: currentTime, subject: stateRef.current.selectedSubject || 'Genel' }, ...prev];
             return prev;
           });
           setTime(0);
-        } else if (transcript.includes('tamam')) {
-          // We can't easily call handleComplete here because it transitions views and clears laps
-          // Triggering a click on "Tamamla" button or duplicating logic
+        } else if (transcript.includes('tamam') || transcript.includes('bitir')) {
           handleComplete();
+        }
+
+        // Voice Subject Switching
+        const subjectsList = getSubjects();
+        for (const sub of subjectsList) {
+          const subName = sub.name.toLowerCase();
+          if (transcript.includes(subName)) {
+            setSelectedSubject(sub.name);
+            break;
+          }
         }
       };
 
       recognition.onerror = (event: any) => {
+        if (event.error === 'no-speech' || event.error === 'network') return;
         console.error("Speech Recognition Error:", event.error);
         if (event.error === 'not-allowed') setIsVoiceMode(false);
+      };
+
+      recognition.onend = () => {
+        if (isVoiceMode && recognition) {
+          try {
+            recognition.start();
+          } catch (e) {
+            // Already started or other benign error
+          }
+        }
       };
 
       recognition.start();
@@ -209,12 +300,18 @@ export default function App() {
     };
   }, [isVoiceMode]); // Dependency on voice mode
 
-  // Timer logic
+  // Timer logic - Highly accurate using timestamps
   useEffect(() => {
     let interval: any = null;
     if (isActive) {
+      // Set the logical start time by subtracting any accumulated time
+      startTimeRef.current = Date.now() - time;
+      
       interval = setInterval(() => {
-        setTime((prevTimeCount) => prevTimeCount + 10);
+        // Calculate the actual elapsed time since start
+        const now = Date.now();
+        const elapsed = now - startTimeRef.current;
+        setTime(elapsed);
       }, 10);
     } else {
       clearInterval(interval);
@@ -227,7 +324,7 @@ export default function App() {
       // Stopping: Save lap and reset
       const currentTime = time; // Capture current value
       if (currentTime > 0) {
-        setLaps(prev => [currentTime, ...prev]);
+        setLaps(prev => [{ time: currentTime, subject: selectedSubject || 'Genel' }, ...prev]);
       }
       setTime(0);
       setIsActive(false);
@@ -244,27 +341,38 @@ export default function App() {
   };
 
   const handleComplete = () => {
-    const { time: currentTime, laps: currentLaps } = stateRef.current;
+    const { time: currentTime, laps: currentLaps, selectedSubject: currentSub } = stateRef.current;
     setIsActive(false);
-    const finalLaps = currentTime > 0 ? [currentTime, ...currentLaps] : currentLaps;
+    
+    const finalLaps = currentTime > 0 
+      ? [{ time: currentTime, subject: currentSub || 'Genel' }, ...currentLaps] 
+      : currentLaps;
     
     if (finalLaps.length > 0) {
-      const sessionTotalTime = finalLaps.reduce((acc, curr) => acc + curr, 0);
+      // Group laps by subject
+      const subjectGroups: { [key: string]: { totalTime: number, questions: number } } = {};
       
-      const newHistoryItem: HistoryItem = {
-        id: Date.now().toString(),
-        questionNumber: finalLaps.length,
-        subject: selectedSubject || 'Genel',
+      finalLaps.forEach(lap => {
+        if (!subjectGroups[lap.subject]) {
+          subjectGroups[lap.subject] = { totalTime: 0, questions: 0 };
+        }
+        subjectGroups[lap.subject].totalTime += lap.time;
+        subjectGroups[lap.subject].questions += 1;
+      });
+
+      const newHistoryItems: HistoryItem[] = Object.keys(subjectGroups).map(sub => ({
+        id: (Date.now() + Math.random() * 1000).toString(),
+        questionNumber: subjectGroups[sub].questions,
+        subject: sub,
         topic: 'Çalışma Oturumu',
-        time: formatMsToDisplay(sessionTotalTime),
+        time: formatMsToDisplay(subjectGroups[sub].totalTime),
         date: 'Bugün',
+        fullDate: new Date().toLocaleDateString('tr-TR'),
         timestamp: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
         color: 'blue'
-      };
+      }));
 
-      setHistoryList(prev => [newHistoryItem, ...prev]);
-      setTotalSolved(prev => prev + finalLaps.length);
-      setTotalTimeMs(prev => prev + sessionTotalTime);
+      setHistoryList(prev => [...newHistoryItems, ...prev]);
       setLaps([]);
       setTime(0);
     }
@@ -284,10 +392,10 @@ export default function App() {
   };
 
   const timeDisplay = formatTime(time);
-  const lastLap = laps[0];
-  const secondLastLap = laps[1];
-  const isBetterThanPrev = lastLap && secondLastLap ? lastLap < secondLastLap : true;
-  const lastLapDisplay = lastLap ? formatTime(lastLap) : null;
+  const lastLap = laps[0]?.time;
+  const secondLastLap = laps[1]?.time;
+  const isBetterThanPrev = (lastLap !== undefined && secondLastLap !== undefined) ? lastLap < secondLastLap : true;
+  const lastLapDisplay = lastLap !== undefined ? formatTime(lastLap) : null;
 
   const avgSpeedSeconds = totalSolved > 0 ? (totalTimeMs / totalSolved / 1000) : 0;
   const totalHours = Math.floor(totalTimeMs / (1000 * 60 * 60));
@@ -300,21 +408,29 @@ export default function App() {
   const renderUserRegistration = () => {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen p-6">
-        <div className="w-full max-w-[440px] bg-white rounded-[32px] p-8 shadow-timer border border-blue-50">
+        <div className={`w-full max-w-[440px] rounded-[32px] p-8 shadow-timer border transition-colors ${
+          isDarkMode ? 'bg-slate-900 border-slate-800 shadow-slate-900/50' : 'bg-white border-blue-50 shadow-timer'
+        }`}>
           <div className="flex justify-center mb-6">
-            <div className="w-16 h-16 bg-blue-50 rounded-2xl flex items-center justify-center text-blue-600">
+            <div className={`w-16 h-16 rounded-2xl flex items-center justify-center text-blue-600 ${
+              isDarkMode ? 'bg-slate-800' : 'bg-blue-50'
+            }`}>
               <User size={32} />
             </div>
           </div>
-          <h1 className="text-3xl font-bold text-center text-blue-600 mb-2">Hoş Geldin!</h1>
-          <p className="text-slate-500 text-center mb-8">Devam etmek için ismini yaz.</p>
+          <h1 className={`text-3xl font-bold text-center mb-2 ${isDarkMode ? 'text-blue-400' : 'text-blue-600'}`}>Hoş Geldin!</h1>
+          <p className={`text-center mb-8 ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>Devam etmek için ismini yaz.</p>
           
           <input 
             type="text" 
             placeholder="İsmin"
             value={registrationName}
             onChange={(e) => setRegistrationName(e.target.value)}
-            className="w-full h-14 bg-slate-50 border border-slate-100 rounded-2xl px-6 font-bold text-slate-900 focus:outline-none focus:border-blue-300 transition-all mb-6"
+            className={`w-full h-14 rounded-2xl px-6 font-bold focus:outline-none transition-all mb-6 border ${
+              isDarkMode 
+                ? 'bg-slate-800 border-slate-700 text-white placeholder-slate-500 focus:border-blue-500' 
+                : 'bg-slate-50 border-slate-100 text-slate-900 placeholder-slate-400 focus:border-blue-300'
+            }`}
           />
 
           <button 
@@ -327,7 +443,9 @@ export default function App() {
               }
             }}
             disabled={!registrationName.trim()}
-            className="w-full h-14 bg-blue-600 text-white font-bold rounded-2xl flex items-center justify-center gap-2 shadow-lg shadow-blue-200 disabled:opacity-50 transition-all hover:bg-blue-700 active:scale-95"
+            className={`w-full h-14 bg-blue-600 text-white font-bold rounded-2xl flex items-center justify-center gap-2 shadow-lg disabled:opacity-50 transition-all hover:bg-blue-700 active:scale-95 ${
+              isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-200'
+            }`}
           >
             Kaydol <ChevronRight size={20} />
           </button>
@@ -338,14 +456,18 @@ export default function App() {
 
   const renderGradeSelect = () => (
     <div className="flex flex-col items-center justify-center min-h-screen p-6">
-      <div className="w-full max-w-[440px] bg-white rounded-[32px] p-8 shadow-timer border border-blue-50">
+      <div className={`w-full max-w-[440px] rounded-[32px] p-8 transition-colors border shadow-timer ${
+        isDarkMode ? 'bg-slate-900 border-slate-800 shadow-slate-900/50' : 'bg-white border-blue-50 shadow-timer'
+      }`}>
         <div className="flex justify-center mb-6">
-          <div className="w-16 h-16 bg-blue-50 rounded-2xl flex items-center justify-center text-blue-600">
+          <div className={`w-16 h-16 rounded-2xl flex items-center justify-center text-blue-600 ${
+            isDarkMode ? 'bg-slate-800' : 'bg-blue-50'
+          }`}>
             <BookOpen size={32} />
           </div>
         </div>
-        <h1 className="text-3xl font-bold text-center text-blue-600 mb-2">Sınıfını Seç</h1>
-        <p className="text-slate-500 text-center mb-8">Çalışma planını kişiselleştirmek için sınıfını seç.</p>
+        <h1 className={`text-3xl font-bold text-center mb-2 ${isDarkMode ? 'text-blue-400' : 'text-blue-600'}`}>Sınıfını Seç</h1>
+        <p className={`text-center mb-8 ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>Çalışma planını kişiselleştirmek için sınıfını seç.</p>
         
         <div className="space-y-6">
           <div>
@@ -361,7 +483,9 @@ export default function App() {
                   className={`p-4 rounded-2xl border transition-all active:scale-95 flex flex-col items-center justify-center ${
                     selectedGrade === grade 
                       ? 'bg-blue-600 border-blue-600 text-white shadow-lg shadow-blue-200' 
-                      : 'bg-white border-slate-100 text-slate-400 hover:border-blue-200'
+                      : isDarkMode 
+                        ? 'bg-slate-800 border-slate-700 text-slate-500 hover:border-blue-500'
+                        : 'bg-white border-slate-100 text-slate-400 hover:border-blue-200'
                   }`}
                 >
                   <span className={`text-2xl font-bold ${selectedGrade === grade ? 'text-white' : 'text-blue-600'}`}>{grade}</span>
@@ -384,7 +508,9 @@ export default function App() {
                   className={`p-4 rounded-2xl border transition-all active:scale-95 flex flex-col items-center justify-center ${
                     selectedGrade === grade 
                       ? 'bg-blue-600 border-blue-600 text-white shadow-lg shadow-blue-200' 
-                      : 'bg-white border-slate-100 text-slate-400 hover:border-blue-200'
+                      : isDarkMode
+                        ? 'bg-slate-800 border-slate-700 text-slate-500 hover:border-blue-500'
+                        : 'bg-white border-slate-100 text-slate-400 hover:border-blue-200'
                   }`}
                 >
                   <span className={`text-2xl font-bold ${selectedGrade === grade ? 'text-white' : 'text-blue-600'}`}>{grade}</span>
@@ -404,7 +530,7 @@ export default function App() {
         </button>
       </div>
       
-      <div className="mt-8 flex items-center gap-2 text-blue-600/30 font-bold">
+      <div className={`mt-8 flex items-center gap-2 font-bold ${isDarkMode ? 'text-blue-600/50' : 'text-blue-600/30'}`}>
         <Flame size={18} /> STUDYFLOW
       </div>
     </div>
@@ -412,10 +538,10 @@ export default function App() {
 
   const renderSubjectSelect = () => {
     return (
-      <ViewContainer>
+      <ViewContainer isDarkMode={isDarkMode}>
         <div className="text-center mb-8">
-          <h2 className="text-3xl font-bold text-slate-900 mb-2">Dersini Seç</h2>
-          <p className="text-slate-500">Hangi dersten soru çözeceksin?</p>
+          <h2 className={`text-3xl font-bold mb-2 ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Dersini Seç</h2>
+          <p className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Hangi dersten soru çözeceksin?</p>
         </div>
 
         <div className="grid grid-cols-2 gap-4">
@@ -425,11 +551,13 @@ export default function App() {
               onClick={() => setSelectedSubject(sub.name)}
               className={`p-6 rounded-3xl border transition-all active:scale-95 flex flex-col items-center justify-center gap-4 ${
                 selectedSubject === sub.name
-                  ? 'bg-blue-600 border-blue-600 text-white shadow-xl shadow-blue-200'
-                  : 'bg-white border-slate-100 text-slate-900 hover:border-blue-200 shadow-sm'
+                  ? `bg-blue-600 border-blue-600 text-white shadow-xl ${isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-200'}`
+                  : isDarkMode
+                    ? 'bg-slate-900 border-slate-800 text-slate-100 hover:border-blue-500 shadow-sm'
+                    : 'bg-white border-slate-100 text-slate-900 hover:border-blue-200 shadow-sm'
               }`}
             >
-              <div className={`p-3 rounded-full ${selectedSubject === sub.name ? 'bg-white/20' : 'bg-slate-50 text-blue-600'}`}>
+              <div className={`p-3 rounded-full ${selectedSubject === sub.name ? 'bg-white/20' : isDarkMode ? 'bg-slate-800 text-blue-400' : 'bg-slate-50 text-blue-600'}`}>
                 {sub.icon}
               </div>
               <span className="font-bold text-lg text-center leading-tight">{sub.name}</span>
@@ -440,7 +568,9 @@ export default function App() {
         <button 
           onClick={() => selectedSubject && setCurrentView('TIMER')}
           disabled={!selectedSubject}
-          className="w-full h-14 bg-blue-600 text-white font-bold rounded-full mt-10 flex items-center justify-center gap-2 shadow-xl shadow-blue-200 disabled:opacity-50 hover:bg-blue-700 transition-all active:scale-95"
+          className={`w-full h-14 bg-blue-600 text-white font-bold rounded-full mt-10 flex items-center justify-center gap-2 shadow-xl disabled:opacity-50 hover:bg-blue-700 transition-all active:scale-95 ${
+            isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-200'
+          }`}
         >
           Devam Et <ChevronRight size={20} />
         </button>
@@ -449,8 +579,10 @@ export default function App() {
   };
 
   const renderTimer = () => (
-    <ViewContainer>
-      <div className="bg-white rounded-[40px] p-8 shadow-timer border border-blue-50 flex flex-col items-center">
+    <ViewContainer isDarkMode={isDarkMode}>
+      <div className={`rounded-[40px] p-8 shadow-timer border flex flex-col items-center transition-colors ${
+        isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-blue-50'
+      }`}>
         <div className="relative w-64 h-64 flex items-center justify-center mb-10">
           <svg className="absolute inset-0 w-full h-full -rotate-90">
             <circle
@@ -458,7 +590,7 @@ export default function App() {
               cy="128"
               r="120"
               fill="none"
-              stroke="#f1f5f9"
+              stroke={isDarkMode ? '#1e293b' : '#f1f5f9'}
               strokeWidth="8"
             />
             <motion.circle
@@ -476,12 +608,14 @@ export default function App() {
             />
           </svg>
           <div className="flex items-baseline relative z-10">
-            <span className="text-7xl font-bold tracking-tighter text-slate-900">{timeDisplay.main}</span>
-            <span className="text-2xl font-bold text-slate-400 ml-1">{timeDisplay.sub}</span>
+            <span className={`text-7xl font-bold tracking-tighter ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{timeDisplay.main}</span>
+            <span className={`text-2xl font-bold ml-1 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>{timeDisplay.sub}</span>
           </div>
-          <div className="absolute bottom-6 flex items-center gap-1.5 px-3 py-1 bg-slate-50 rounded-full border border-slate-100">
-            <span className="text-[10px] font-bold text-slate-400">
-              PREV: {lastLapDisplay ? lastLapDisplay.full : '00:00.00'}
+          <div className={`absolute bottom-6 flex items-center gap-1.5 px-3 py-1 rounded-full border ${
+            isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50 border-slate-100'
+          }`}>
+            <span className={`text-[10px] font-bold ${isDarkMode ? 'text-slate-400' : 'text-slate-400'}`}>
+              {lastLapDisplay ? lastLapDisplay.full : '00:00.00'}
             </span>
             {lastLap && secondLastLap && (
               isBetterThanPrev 
@@ -491,15 +625,12 @@ export default function App() {
           </div>
         </div>
 
-        <div className="flex items-center gap-3 bg-blue-50/50 px-6 py-3 rounded-full mb-8">
-          <div className={`w-2.5 h-2.5 bg-blue-600 rounded-full ${isActive ? 'voice-pulse' : ''}`}></div>
-          <span className="text-sm font-medium text-blue-900">Say "Start" to reset and begin</span>
-        </div>
-
         <div className="w-full space-y-4">
           <button 
             onClick={handleToggle}
-            className="w-full h-16 bg-blue-600 text-white rounded-full font-bold text-xl flex items-center justify-center gap-3 shadow-xl shadow-blue-200 active:scale-[0.98] transition-all hover:bg-blue-700"
+            className={`w-full h-16 bg-blue-600 text-white rounded-full font-bold text-xl flex items-center justify-center gap-3 shadow-xl active:scale-[0.98] transition-all hover:bg-blue-700 ${
+              isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-200'
+            }`}
           >
             {isActive ? <Square size={24} fill="white" /> : <Play size={24} fill="white" />}
             {isActive ? 'Durdur' : 'Başlat'}
@@ -508,13 +639,17 @@ export default function App() {
           <div className="grid grid-cols-2 gap-4">
             <button 
               onClick={() => { setIsActive(false); setTime(0); }}
-              className="h-14 bg-slate-50 text-slate-900 rounded-full font-bold flex items-center justify-center gap-2 hover:bg-slate-100 transition-all active:scale-[0.98]"
+              className={`h-14 rounded-full font-bold flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
+                isDarkMode ? 'bg-slate-800 text-slate-100 hover:bg-slate-700' : 'bg-slate-50 text-slate-900 hover:bg-slate-100'
+              }`}
             >
               <RotateCcw size={20} /> Sıfırla
             </button>
             <button 
               onClick={handleComplete}
-              className="h-14 bg-slate-50 text-slate-900 rounded-full font-bold flex items-center justify-center gap-2 hover:bg-slate-100 transition-all active:scale-[0.98]"
+              className={`h-14 rounded-full font-bold flex items-center justify-center gap-2 transition-all active:scale-[0.98] ${
+                isDarkMode ? 'bg-slate-800 text-slate-100 hover:bg-slate-700' : 'bg-slate-50 text-slate-900 hover:bg-slate-100'
+              }`}
             >
               <CheckCircle2 size={20} /> Tamamla
             </button>
@@ -522,14 +657,18 @@ export default function App() {
         </div>
       </div>
 
-      <div className="mt-8 bg-white/50 backdrop-blur-sm rounded-3xl p-6 border border-white flex items-center justify-between shadow-sm">
+      <div className={`mt-8 backdrop-blur-sm rounded-3xl p-6 border flex items-center justify-between shadow-sm transition-colors ${
+        isDarkMode ? 'bg-slate-900/60 border-slate-800' : 'bg-white/50 border-white'
+      }`}>
         <div className="flex items-center gap-4">
-          <div className="w-12 h-12 bg-white rounded-2xl flex items-center justify-center text-blue-600 shadow-sm">
+          <div className={`w-12 h-12 rounded-2xl flex items-center justify-center text-blue-600 shadow-sm ${
+            isDarkMode ? 'bg-slate-800' : 'bg-white'
+          }`}>
             <Mic size={24} />
           </div>
           <div>
-            <h3 className="font-bold text-slate-900">Sesli Komut</h3>
-            <p className="text-xs text-slate-500">Uygulamayı sesinle kontrol et</p>
+            <h3 className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Sesli Komut</h3>
+            <p className={`text-xs ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>Uygulamayı sesinle kontrol et</p>
           </div>
         </div>
         <button 
@@ -542,59 +681,78 @@ export default function App() {
 
       <div className="mt-8 grid grid-cols-3 gap-4 text-center">
         <div>
-          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2">Başlat</p>
-          <span className="px-3 py-1 bg-white border border-slate-100 rounded-lg text-xs font-bold text-slate-600 shadow-sm">"Başlat"</span>
+          <p className={`text-[10px] font-bold uppercase tracking-widest mb-2 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>Başlat</p>
+          <span className={`px-3 py-1 border rounded-lg text-xs font-bold shadow-sm ${
+            isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'
+          }`}>"Başlat"</span>
         </div>
         <div>
-          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2">Duraklat</p>
-          <span className="px-3 py-1 bg-white border border-slate-100 rounded-lg text-xs font-bold text-slate-600 shadow-sm">"Dur"</span>
+          <p className={`text-[10px] font-bold uppercase tracking-widest mb-2 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>Duraklat</p>
+          <span className={`px-3 py-1 border rounded-lg text-xs font-bold shadow-sm ${
+            isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'
+          }`}>"Dur"</span>
         </div>
         <div>
-          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2">Bitir</p>
-          <span className="px-3 py-1 bg-white border border-slate-100 rounded-lg text-xs font-bold text-slate-600 shadow-sm">"Tamam"</span>
+          <p className={`text-[10px] font-bold uppercase tracking-widest mb-2 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>Bitir</p>
+          <span className={`px-3 py-1 border rounded-lg text-xs font-bold shadow-sm ${
+            isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'
+          }`}>"Tamam"</span>
         </div>
       </div>
     </ViewContainer>
   );
 
   const renderHistory = () => (
-    <ViewContainer>
+    <ViewContainer isDarkMode={isDarkMode}>
       <div className="mb-8">
-        <h2 className="text-4xl font-extrabold text-slate-900 mb-2">Geçmiş</h2>
-        <p className="text-slate-500">Odaklanma yolculuğun ve çözülen sorular.</p>
+        <h2 className={`text-4xl font-extrabold mb-2 ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Geçmiş</h2>
+        <p className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Odaklanma yolculuğun ve çözülen sorular.</p>
       </div>
 
       <div className="space-y-6">
         <div className="flex items-center gap-3">
-          <div className="h-[1px] flex-1 bg-slate-200"></div>
-          <span className="text-[10px] font-bold text-slate-400 tracking-widest uppercase">BUGÜN</span>
-          <div className="h-[1px] flex-1 bg-slate-200"></div>
+          <div className={`h-[1px] flex-1 ${isDarkMode ? 'bg-slate-800' : 'bg-slate-200'}`}></div>
+          <span className={`text-[10px] font-bold tracking-widest uppercase ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>BUGÜN</span>
+          <div className={`h-[1px] flex-1 ${isDarkMode ? 'bg-slate-800' : 'bg-slate-200'}`}></div>
         </div>
 
         {historyList.map((item) => (
           <motion.div 
             key={item.id}
             whileHover={{ y: -2 }}
-            className={`bg-white rounded-2xl p-5 shadow-sm border border-slate-50 flex items-center justify-between ${item.date !== 'Bugün' ? 'opacity-80' : ''}`}
+            className={`rounded-2xl p-5 border transition-colors ${
+              isDarkMode 
+                ? 'bg-slate-900 border-slate-800 shadow-none' 
+                : 'bg-white border-slate-50 shadow-sm'
+            } ${item.date !== 'Bugün' ? 'opacity-60' : ''}`}
           >
             <div className="flex items-center gap-4">
-              <div className={`w-12 h-12 rounded-xl flex items-center justify-center ${
-                item.date !== 'Bugün' ? 'bg-slate-100 text-slate-400' : 
-                item.color === 'blue' ? 'bg-blue-50 text-blue-600' : 'bg-purple-50 text-purple-600'
+              <div className={`w-12 h-12 rounded-xl flex items-center justify-center transition-colors ${
+                item.date !== 'Bugün' ? (isDarkMode ? 'bg-slate-800 text-slate-500' : 'bg-slate-100 text-slate-400') : 
+                item.color === 'blue' ? (isDarkMode ? 'bg-blue-900/30 text-blue-400' : 'bg-blue-50 text-blue-600') : 
+                (isDarkMode ? 'bg-purple-900/30 text-purple-400' : 'bg-purple-50 text-purple-600')
               }`}>
                 <CheckCircle2 size={24} />
               </div>
               <div>
-                <h4 className="font-bold text-slate-900">{item.date === 'Bugün' ? `${item.questionNumber} Soru Çözüldü` : `Soru #${item.questionNumber}`}</h4>
-                <p className="text-xs text-slate-400 font-bold uppercase tracking-wider">{item.subject} • {item.topic}</p>
+                <h4 className={`font-bold transition-colors ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
+                  {item.date === 'Bugün' ? `${item.questionNumber} Soru Çözüldü` : `Soru #${item.questionNumber}`}
+                </h4>
+                <p className={`text-xs font-bold uppercase tracking-wider transition-colors ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+                  {item.subject} • {item.topic}
+                </p>
               </div>
             </div>
             <div className="text-right">
-              <div className={`flex items-center gap-1 font-bold mb-1 ${item.date !== 'Bugün' ? 'text-slate-500' : 'text-blue-600'}`}>
+              <div className={`flex items-center gap-1 font-bold mb-1 transition-colors ${
+                item.date !== 'Bugün' ? (isDarkMode ? 'text-slate-500' : 'text-slate-500') : (isDarkMode ? 'text-blue-400' : 'text-blue-600')
+              }`}>
                 <Clock size={14} />
                 <span>{item.time}</span>
               </div>
-              <p className="text-[10px] font-bold text-slate-400 uppercase">{item.date}, {item.timestamp}</p>
+              <p className={`text-[10px] font-bold uppercase transition-colors ${isDarkMode ? 'text-slate-600' : 'text-slate-400'}`}>
+                {item.date}, {item.timestamp}
+              </p>
             </div>
           </motion.div>
         ))}
@@ -602,15 +760,109 @@ export default function App() {
     </ViewContainer>
   );
 
-  const renderStats = () => (
-    <ViewContainer>
-      <div className="bg-white rounded-[40px] p-8 shadow-timer border border-blue-50 flex flex-col items-center mb-8">
-        <span className="text-[10px] font-bold text-slate-400 tracking-widest uppercase mb-4">GÜNLÜK HEDEF</span>
-        <h2 className="text-2xl font-bold text-slate-900 mb-8 text-center">{totalSolved % dailyGoal}/{dailyGoal} soru çözüldü</h2>
+  const renderStats = () => {
+    const subjects = getSubjects();
+    const currentSubjects = [{ name: 'Hepsi' }, ...subjects];
+    const statData = activeStatSubject ? getSubjectWeeklyData(activeStatSubject) : [];
+
+    // Calculate subject-specific stats for the analysis card
+    const filteredHistory = activeStatSubject === 'Hepsi' 
+      ? historyList 
+      : historyList.filter(item => item.subject === activeStatSubject);
+      
+    const subjectTotalSolved = filteredHistory.reduce((acc, curr) => acc + curr.questionNumber, 0);
+    const subjectTotalTimeMs = filteredHistory.reduce((acc, curr) => {
+      const [m, s] = curr.time.split(':').map(Number);
+      return acc + (m * 60 + s) * 1000;
+    }, 0);
+    
+    const subjectAvgSpeedSeconds = subjectTotalSolved > 0 ? (subjectTotalTimeMs / subjectTotalSolved / 1000) : 0;
+    const sAvgMin = Math.floor(subjectAvgSpeedSeconds / 60);
+    const sAvgSec = Math.floor(subjectAvgSpeedSeconds % 60);
+
+    const dailyStats = Array.from(new Set(historyList.map(h => h.fullDate))).map(date => {
+      const items = historyList.filter(h => h.fullDate === date);
+      const questions = items.reduce((sum, item) => sum + item.questionNumber, 0);
+      const timeMs = items.reduce((sum, item) => {
+        const [m, s] = item.time.split(':').map(Number);
+        return sum + (m * 60 + s) * 1000;
+      }, 0);
+      return { date, questions, timeMs };
+    });
+
+    const personalRecord = dailyStats.length > 0 ? Math.max(...dailyStats.map(s => s.questions)) : 0;
+    const maxDailyTimeMs = dailyStats.length > 0 ? Math.max(...dailyStats.map(s => s.timeMs)) : 0;
+    
+    const formatMsToShort = (ms: number) => {
+      const totalSeconds = Math.floor(ms / 1000);
+      const hours = Math.floor(totalSeconds / 3600);
+      const minutes = Math.floor((totalSeconds % 3600) / 60);
+      if (hours > 0) return `${hours}sa ${minutes}dk`;
+      return `${minutes}dk`;
+    };
+
+    const handleCycleSubject = () => {
+      const currentIndex = currentSubjects.findIndex(s => s.name === activeStatSubject);
+      const nextIndex = (currentIndex + 1) % currentSubjects.length;
+      setActiveStatSubject(currentSubjects[nextIndex].name);
+      
+      // Auto-scroll the subject tabs when cycling
+      if (scrollRef.current) {
+        const itemWidth = 100; // approximate
+        scrollRef.current.scrollTo({ left: nextIndex * itemWidth, behavior: 'smooth' });
+      }
+    };
+
+    const handleMouseDown = (e: React.MouseEvent) => {
+      if (!scrollRef.current) return;
+      setIsDragging(true);
+      setDragMoved(false);
+      setStartX(e.pageX - scrollRef.current.offsetLeft);
+      setScrollLeftState(scrollRef.current.scrollLeft);
+    };
+
+    const handleMouseLeave = () => {
+      setIsDragging(false);
+    };
+
+    const handleMouseUp = () => {
+      // Small delay to ensure onClick doesn't see dragMoved as false instantly?
+      // Actually onClick happens after mouseUp.
+      // We'll reset dragging in a setTimeout to let the click handler use the state.
+      setTimeout(() => {
+        setIsDragging(false);
+      }, 50);
+    };
+
+    const handleMouseMove = (e: React.MouseEvent) => {
+      if (!isDragging || !scrollRef.current) return;
+      
+      const x = e.pageX - scrollRef.current.offsetLeft;
+      const walk = (x - startX) * 2; // scroll speed
+      
+      if (Math.abs(x - startX) > 5) {
+        setDragMoved(true);
+      }
+      
+      if (dragMoved) {
+        e.preventDefault();
+        scrollRef.current.scrollLeft = scrollLeftState - walk;
+      }
+    };
+
+    return (
+      <ViewContainer isDarkMode={isDarkMode}>
+      <div className={`rounded-[40px] p-8 border flex flex-col items-center mb-8 transition-colors ${
+        isDarkMode ? 'bg-slate-900 border-slate-800 shadow-slate-950/50' : 'bg-white border-blue-50 shadow-timer'
+      }`}>
+        <span className={`text-[10px] font-bold tracking-widest uppercase mb-4 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>GÜNLÜK HEDEF</span>
+        <h2 className={`text-2xl font-bold mb-8 text-center ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+          {totalSolved % dailyGoal}/{dailyGoal} soru çözüldü
+        </h2>
         
         <div className="relative w-44 h-44 flex items-center justify-center mb-8">
           <svg className="absolute inset-0 w-full h-full -rotate-90">
-            <circle cx="88" cy="88" r="80" fill="none" stroke="#f8fafc" strokeWidth="10" />
+            <circle cx="88" cy="88" r="80" fill="none" stroke={isDarkMode ? '#1e293b' : '#f8fafc'} strokeWidth="10" />
             <circle 
               cx="88" cy="88" r="80" fill="none" stroke="#2563eb" strokeWidth="10" 
               strokeDasharray="502" strokeDashoffset={502 * (1 - (totalSolved % dailyGoal) / dailyGoal)} strokeLinecap="round" 
@@ -618,57 +870,82 @@ export default function App() {
           </svg>
           <div className="text-center">
             <p className="text-4xl font-extrabold text-blue-600 leading-none">{Math.round(((totalSolved % dailyGoal) / dailyGoal) * 100)}%</p>
-            <p className="text-[10px] font-bold text-slate-400 mt-1 uppercase tracking-wider">TAMAMLANDI</p>
+            <p className={`text-[10px] font-bold mt-1 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>TAMAMLANDI</p>
           </div>
         </div>
 
         <div className="grid grid-cols-2 gap-4 w-full">
-          <div className="bg-slate-50 rounded-2xl p-4 text-center">
-            <p className="text-[10px] font-bold text-slate-400 mb-1 uppercase tracking-wider">TOPLAM SÜRE</p>
-            <p className="text-xl font-extrabold text-slate-900">{totalHours}s {totalMinutes}dk</p>
+          <div className={`rounded-2xl p-4 text-center ${isDarkMode ? 'bg-slate-800' : 'bg-slate-50'}`}>
+            <p className={`text-[10px] font-bold mb-1 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>TOPLAM SÜRE</p>
+            <p className={`text-xl font-extrabold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{totalHours}s {totalMinutes}dk</p>
           </div>
-          <div className="bg-slate-50 rounded-2xl p-4 text-center">
-            <p className="text-[10px] font-bold text-slate-400 mb-1 uppercase tracking-wider">ORTALAMA HIZ</p>
-            <p className="text-xl font-extrabold text-slate-900">{avgMin}dk {avgSec}sn</p>
+          <div className={`rounded-2xl p-4 text-center ${isDarkMode ? 'bg-slate-800' : 'bg-slate-50'}`}>
+            <p className={`text-[10px] font-bold mb-1 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>ORTALAMA HIZ</p>
+            <p className={`text-xl font-extrabold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{avgMin}dk {avgSec}sn</p>
           </div>
         </div>
       </div>
 
-      <div className="flex gap-2 mb-8 overflow-x-auto no-scrollbar pb-2">
-        {['Hepsi', 'Matematik', 'Fizik', 'Biyoloji'].map((cat, i) => (
-          <button 
-            key={cat}
-            className={`px-6 py-2 rounded-full font-bold text-sm whitespace-nowrap transition-all ${
-              i === 0 ? 'bg-blue-600 text-white shadow-lg shadow-blue-100' : 'bg-white border border-slate-100 text-slate-400'
-            }`}
-          >
-            {cat}
-          </button>
-        ))}
+      <div className="relative mb-8">
+        <div 
+          ref={scrollRef}
+          onMouseDown={handleMouseDown}
+          onMouseLeave={handleMouseLeave}
+          onMouseUp={handleMouseUp}
+          onMouseMove={handleMouseMove}
+          className={`flex gap-3 overflow-x-auto no-scrollbar pb-2 px-6 ${isDragging ? 'cursor-grabbing select-none scroll-auto' : 'cursor-grab scroll-smooth'}`}
+        >
+          {currentSubjects.map((sub) => (
+            <button 
+              key={sub.name}
+              onClick={() => {
+                if (!dragMoved) setActiveStatSubject(sub.name);
+              }}
+              className={`px-6 py-2 rounded-full font-bold text-sm whitespace-nowrap transition-all border flex-shrink-0 pointer-events-auto ${
+                activeStatSubject === sub.name 
+                  ? `bg-blue-600 text-white border-blue-600 shadow-lg ${isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-100'}` 
+                  : isDarkMode
+                    ? 'bg-slate-900 border-slate-800 text-slate-500 shadow-none'
+                    : 'bg-white border-slate-100 text-slate-400 shadow-sm'
+              }`}
+            >
+              {sub.name}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="bg-white rounded-3xl p-6 border border-slate-50 shadow-sm mb-6">
+      <div className={`rounded-3xl p-6 border mb-6 transition-colors ${
+        isDarkMode ? 'bg-slate-900 border-slate-800 shadow-none' : 'bg-white border-slate-50 shadow-sm'
+      }`}>
         <div className="flex justify-between items-center mb-6">
-          <h3 className="font-bold text-slate-900">Haftalık İstikrar</h3>
+          <h3 className={`font-bold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{activeStatSubject} Haftalık Dağılım</h3>
           <TrendingUp size={20} className="text-blue-600" />
         </div>
         
-        <div className="h-40 w-full">
+        <div className="h-48 w-full mt-4">
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={WEEKLY_STATS}>
-              <Bar dataKey="value" radius={[6, 6, 6, 6]}>
-                {WEEKLY_STATS.map((entry, index) => (
+            <BarChart data={statData} margin={{ top: 20, right: 0, left: 0, bottom: 0 }}>
+              <Bar dataKey="questions" radius={[6, 6, 0, 0]} barSize={32}>
+                {statData.map((entry, index) => (
                   <Cell 
                     key={`cell-${index}`} 
-                    fill={index === 3 ? '#2563eb' : '#e2e8f0'} 
+                    fill={index === statData.length - 1 ? '#2563eb' : (isDarkMode ? '#1e293b' : '#e2e8f0')} 
                   />
                 ))}
+                <LabelList 
+                  dataKey="questions" 
+                  position="insideTop" 
+                  fill={isDarkMode ? "#94a3b8" : "#475569"}
+                  style={{ fontSize: '10px', fontWeight: 'bold' }}
+                  dy={-15}
+                />
               </Bar>
               <XAxis 
                 dataKey="day" 
                 axisLine={false} 
                 tickLine={false} 
-                tick={{ fill: '#94a3b8', fontSize: 10, fontWeight: 700 }} 
+                tick={{ fill: isDarkMode ? '#475569' : '#94a3b8', fontSize: 10, fontWeight: 700 }} 
                 dy={10}
               />
             </BarChart>
@@ -676,58 +953,94 @@ export default function App() {
         </div>
       </div>
 
-      <h3 className="font-bold text-slate-900 flex items-center gap-2 mb-4">
+      <h3 className={`font-bold flex items-center gap-2 mb-4 ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
         <BarChart3 size={20} className="text-blue-600" /> Ders Bazlı Analiz
       </h3>
 
       <div className="space-y-4">
-        <div className="bg-white rounded-3xl p-6 border border-slate-50 shadow-sm gap-4">
+        <motion.div 
+          whileTap={{ scale: 0.98 }}
+          onClick={handleCycleSubject}
+          className={`rounded-3xl p-6 border gap-4 transition-all cursor-pointer select-none active:ring-2 active:ring-blue-500/20 ${
+          isDarkMode ? 'bg-slate-900 border-slate-800 shadow-none hover:bg-slate-800/50' : 'bg-white border-slate-50 shadow-sm hover:bg-slate-50'
+        }`}>
           <div className="flex items-center justify-between mb-6">
             <div className="flex items-center gap-4">
-              <div className="w-12 h-12 bg-blue-50 rounded-2xl flex items-center justify-center text-blue-600">
-                <FunctionSquare size={24} />
+              <div className={`w-12 h-12 rounded-2xl flex items-center justify-center text-blue-600 ${
+                isDarkMode ? 'bg-blue-900/30' : 'bg-blue-50'
+              }`}>
+                <BarChart3 size={24} />
               </div>
               <div>
-                <h4 className="font-bold text-slate-900">Matematik</h4>
-                <p className="text-[10px] font-bold text-slate-400 uppercase">SON 7 GÜN</p>
+                <h4 className={`font-bold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{activeStatSubject}</h4>
+                <p className={`text-[10px] font-bold uppercase ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>SON 7 GÜN ANALİZİ</p>
               </div>
             </div>
             <div className="text-right">
-              <span className="text-2xl font-extrabold text-blue-600">85%</span>
-              <p className="text-[10px] font-bold text-green-500 uppercase">+5% Pts</p>
+              <span className="text-2xl font-extrabold text-blue-600">
+                {subjectTotalSolved > 0 ? Math.min(100, Math.floor(subjectTotalSolved / (dailyGoal / 10) * 10)) : 0}%
+              </span>
+              <p className="text-[10px] font-bold text-slate-500 uppercase">Hedef Tamam.</p>
             </div>
           </div>
           <div className="grid grid-cols-2 gap-4">
-            <div className="bg-slate-50/50 rounded-2xl p-4 border border-slate-50">
-              <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">SORU</p>
-              <p className="text-xl font-extrabold text-slate-900">142 <span className="text-xs text-slate-400 font-medium">çözülen</span></p>
+            <div className={`rounded-2xl p-4 border transition-colors ${
+              isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50/50 border-slate-50'
+            }`}>
+              <p className={`text-[10px] font-bold uppercase mb-1 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>TOPLAM SORU</p>
+              <p className={`text-xl font-extrabold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
+                {subjectTotalSolved} <span className="text-xs text-slate-400 font-medium whitespace-nowrap">çözülen</span>
+              </p>
             </div>
-            <div className="bg-slate-50/50 rounded-2xl p-4 border border-slate-50">
-              <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">HIZ</p>
-              <p className="text-xl font-extrabold text-slate-900">52sn <span className="text-xs text-slate-400 font-medium">soru/baş</span></p>
+            <div className={`rounded-2xl p-4 border transition-colors ${
+              isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50/50 border-slate-50'
+            }`}>
+              <p className={`text-[10px] font-bold uppercase mb-1 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>ORTALAMA HIZ</p>
+              <p className={`text-xl font-extrabold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
+                {sAvgMin > 0 ? `${sAvgMin}d ` : ''}{sAvgSec}sn <span className="text-xs text-slate-400 font-medium whitespace-nowrap">soru/baş</span>
+              </p>
             </div>
           </div>
-        </div>
+        </motion.div>
 
         <div className="grid grid-cols-2 gap-4">
-          <div className="bg-blue-600 p-6 rounded-3xl shadow-xl shadow-blue-100 flex flex-col justify-between h-44">
+          <div className={`bg-blue-600 p-6 rounded-3xl shadow-xl flex flex-col justify-between h-44 transition-transform active:scale-95 ${
+            isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-100'
+          }`}>
             <Flame size={24} className="text-white" fill="white" />
             <div>
-              <p className="text-[10px] font-bold text-white/50 uppercase mb-1">SERİ</p>
-              <p className="text-2xl font-extrabold text-white">12 Gün</p>
+              <p className="text-[10px] font-bold text-white/50 uppercase mb-1">ÇALIŞMA SERİSİ</p>
+              <p className="text-2xl font-extrabold text-white">
+                {Array.from(new Set(historyList.map(h => h.fullDate))).filter(date => {
+                  const dayTotal = historyList
+                    .filter(h => h.fullDate === date)
+                    .reduce((sum, item) => sum + item.questionNumber, 0);
+                  return dayTotal >= dailyGoal;
+                }).length} Gün
+              </p>
             </div>
           </div>
-          <div className="bg-white p-6 rounded-3xl border border-slate-50 shadow-sm flex flex-col justify-between h-44">
+          <motion.div 
+            whileTap={{ scale: 0.95 }}
+            onClick={() => setShowMaxTime(!showMaxTime)}
+            className={`p-6 rounded-3xl border flex flex-col justify-between h-44 transition-all cursor-pointer select-none active:ring-2 active:ring-blue-500/20 ${
+              isDarkMode ? 'bg-slate-900 border-slate-800 shadow-none hover:bg-slate-800' : 'bg-white border-slate-50 shadow-sm hover:bg-slate-100'
+            }`}>
             <TrendingUp size={24} className="text-blue-600" />
             <div>
-              <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">EN İYİ HIZ</p>
-              <p className="text-2xl font-extrabold text-slate-900">45sn / s</p>
+              <p className={`text-[10px] font-bold uppercase mb-1 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+                {showMaxTime ? 'EN UZUN OTURUM' : 'KİŞİSEL REKOR'}
+              </p>
+              <p className={`text-2xl font-extrabold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
+                {showMaxTime ? formatMsToShort(maxDailyTimeMs) : `${personalRecord} Soru`}
+              </p>
             </div>
-          </div>
+          </motion.div>
         </div>
       </div>
     </ViewContainer>
   );
+};
 
   // --- MAIN RENDER ---
 
@@ -735,16 +1048,27 @@ export default function App() {
     localStorage.removeItem('studyflow_user');
     localStorage.removeItem('studyflow_grade');
     localStorage.removeItem('studyflow_goal');
+    localStorage.removeItem('studyflow_history');
     setUser(null);
     setSelectedGrade(null);
     setSelectedSubject(null);
+    setHistoryList([]);
     setRegistrationName('');
     setCurrentView('USER_REGISTRATION');
     setIsProfileMenuOpen(false);
   };
 
+  const handleResetData = () => {
+    localStorage.removeItem('studyflow_history');
+    setHistoryList([]);
+    setLaps([]);
+    setTime(0);
+    setIsActive(false);
+    setIsProfileMenuOpen(false);
+  };
+
   return (
-    <div className="relative min-h-screen">
+    <div className={`relative min-h-screen transition-colors duration-500 ${isDarkMode ? 'bg-slate-950 text-slate-100' : 'bg-surface-bg text-slate-900'}`}>
       <AnimatePresence mode="wait">
         {currentView === 'USER_REGISTRATION' && (
           <motion.div key="registration" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
@@ -781,7 +1105,9 @@ export default function App() {
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
               transition={{ type: 'spring', damping: 25, stiffness: 200 }}
-              className="fixed top-0 left-0 bottom-0 w-[300px] bg-white z-[70] shadow-2xl p-8 flex flex-col"
+              className={`fixed top-0 left-0 bottom-0 w-[300px] z-[70] shadow-2xl p-8 flex flex-col transition-colors ${
+                isDarkMode ? 'bg-slate-900' : 'bg-white'
+              }`}
             >
               <div className="flex items-center gap-3 mb-10">
                 <Flame className="text-blue-600" fill="#2563eb" />
@@ -789,7 +1115,7 @@ export default function App() {
               </div>
               
               <div className="flex-1 overflow-y-auto no-scrollbar">
-                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-4">DERS DEĞİŞTİR</p>
+                <p className={`text-[10px] font-bold uppercase tracking-widest mb-4 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>DERS DEĞİŞTİR</p>
                 <div className="space-y-2">
                   {currentSubjects.map((sub) => (
                     <button
@@ -800,7 +1126,9 @@ export default function App() {
                         setCurrentView('TIMER');
                       }}
                       className={`w-full p-4 rounded-2xl flex items-center gap-4 transition-all ${
-                        selectedSubject === sub.name ? 'bg-blue-50 text-blue-600' : 'hover:bg-slate-50 text-slate-600'
+                        selectedSubject === sub.name 
+                          ? (isDarkMode ? 'bg-blue-900/30 text-blue-400' : 'bg-blue-50 text-blue-600') 
+                          : (isDarkMode ? 'hover:bg-slate-800 text-slate-400' : 'hover:bg-slate-50 text-slate-600')
                       }`}
                     >
                       <div className={`${selectedSubject === sub.name ? 'text-blue-600' : 'text-slate-400'}`}>
@@ -813,13 +1141,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="pt-8 border-t border-slate-50 mt-auto">
-                <button 
-                  onClick={() => { setCurrentView('GRADE_SELECT'); setIsMenuOpen(false); }}
-                  className="w-full p-4 rounded-2xl text-slate-400 hover:bg-slate-50 flex items-center gap-4 font-bold text-sm"
-                >
-                  <RotateCcw size={18} /> Sınıf Değiştir
-                </button>
+              <div className={`mt-auto ${isDarkMode ? 'border-slate-800' : 'border-slate-50'}`}>
               </div>
             </motion.div>
           </>
@@ -827,23 +1149,29 @@ export default function App() {
       </AnimatePresence>
 
       {/* Top App Bar */}
-      <header className="fixed top-0 left-0 w-full h-20 bg-white/80 backdrop-blur-md z-[55] px-6 flex items-center justify-between border-b border-slate-50">
+      <header className={`fixed top-0 left-0 w-full h-20 backdrop-blur-md z-[55] px-6 flex items-center justify-between border-b transition-colors ${
+        isDarkMode ? 'bg-slate-950/80 border-slate-800' : 'bg-white/80 border-slate-50'
+      }`}>
         <div className="flex items-center gap-4">
           <button 
             onClick={() => setIsMenuOpen(true)}
-            className="p-2 -ml-2 text-slate-900 active:scale-90 transition-transform duration-200"
+            className={`p-2 -ml-2 active:scale-90 transition-all ${isDarkMode ? 'text-white' : 'text-slate-900'}`}
           >
             <Menu size={24} />
           </button>
           <div className="flex flex-col">
             <h1 className="text-xl font-black tracking-tighter text-blue-600 italic leading-none">STUDYFLOW</h1>
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{selectedSubject || 'Ders Seçilmedi'}</p>
+            <p className={`text-[10px] font-bold uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+              {selectedSubject || 'Ders Seçilmedi'}
+            </p>
           </div>
         </div>
         <div className="relative">
           <button 
             onClick={() => setIsProfileMenuOpen(!isProfileMenuOpen)}
-            className="w-10 h-10 rounded-full border-2 border-blue-100 overflow-hidden bg-white flex items-center justify-center text-blue-600 active:scale-90 transition-transform"
+            className={`w-10 h-10 rounded-full border-2 overflow-hidden flex items-center justify-center transition-all active:scale-90 ${
+              isDarkMode ? 'border-slate-800 bg-slate-800 text-blue-400' : 'border-blue-100 bg-white text-blue-600'
+            }`}
           >
             <User size={20} />
           </button>
@@ -856,11 +1184,13 @@ export default function App() {
                   initial={{ opacity: 0, scale: 0.95, y: 10 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.95, y: 10 }}
-                  className="absolute right-0 mt-3 w-56 bg-white rounded-2xl shadow-2xl border border-slate-100 p-2 z-20"
+                  className={`absolute right-0 mt-3 w-56 rounded-2xl shadow-2xl border p-2 z-20 transition-colors ${
+                    isDarkMode ? 'bg-slate-900 border-slate-800 shadow-slate-950/50' : 'bg-white border-slate-100'
+                  }`}
                 >
-                  <div className="p-3 border-b border-slate-50 mb-1">
-                    <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">PROFIL</p>
-                    <p className="font-bold text-slate-900">{user?.name}</p>
+                  <div className={`p-3 border-b mb-1 ${isDarkMode ? 'border-slate-800' : 'border-slate-50'}`}>
+                    <p className={`text-xs font-bold uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>PROFIL</p>
+                    <p className={`font-bold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{user?.name}</p>
                   </div>
                   <button 
                     onClick={() => {
@@ -868,7 +1198,9 @@ export default function App() {
                       setIsProfileMenuOpen(false);
                       setTempGoal(dailyGoal);
                     }}
-                    className="w-full flex items-center gap-3 p-3 text-sm font-bold text-slate-600 hover:bg-slate-50 rounded-xl transition-all"
+                    className={`w-full flex items-center gap-3 p-3 text-sm font-bold rounded-xl transition-all ${
+                      isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-slate-50'
+                    }`}
                   >
                     <TrendingUp size={18} className="text-blue-500" /> Günlük Hedef Belirle
                   </button>
@@ -877,20 +1209,39 @@ export default function App() {
                       setCurrentView('GRADE_SELECT');
                       setIsProfileMenuOpen(false);
                     }}
-                    className="w-full flex items-center gap-3 p-3 text-sm font-bold text-slate-600 hover:bg-slate-50 rounded-xl transition-all"
+                    className={`w-full flex items-center gap-3 p-3 text-sm font-bold rounded-xl transition-all ${
+                      isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-slate-50'
+                    }`}
                   >
                     <BookOpen size={18} className="text-blue-500" /> Sınıf Değiştir
                   </button>
                   <button 
-                    className="w-full flex items-center gap-3 p-3 text-sm font-bold text-slate-600 hover:bg-slate-50 rounded-xl transition-all"
+                    onClick={() => {
+                      setIsDarkMode(!isDarkMode);
+                      setIsProfileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-3 p-3 text-sm font-bold rounded-xl transition-all ${
+                      isDarkMode ? 'text-slate-300 hover:bg-slate-700' : 'text-slate-600 hover:bg-slate-50'
+                    }`}
                   >
-                    <Palette size={18} className="text-blue-500" /> Tema Değiştir
+                    {isDarkMode ? <Sun size={18} className="text-yellow-400" /> : <Moon size={18} className="text-blue-500" />}
+                    {isDarkMode ? 'Açık Tema' : 'Karanlık Tema'}
+                  </button>
+                  <button 
+                    onClick={handleResetData}
+                    className={`w-full flex items-center gap-3 p-3 text-sm font-bold rounded-xl transition-all ${
+                      isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <RotateCcw size={18} className="text-orange-500" /> Verileri Sıfırla
                   </button>
                   <button 
                     onClick={handleLogout}
-                    className="w-full flex items-center gap-3 p-3 text-sm font-bold text-red-500 hover:bg-red-50 rounded-xl transition-all mt-1"
+                    className={`w-full flex items-center gap-3 p-3 text-sm font-bold rounded-xl transition-all mt-1 ${
+                      isDarkMode ? 'text-red-400 hover:bg-red-950/30' : 'text-red-500 hover:bg-red-50'
+                    }`}
                   >
-                    <RotateCcw size={18} className="text-red-500" /> Çıkış Yap
+                    <RotateCcw size={18} className={isDarkMode ? 'text-red-400' : 'text-red-500'} /> Çıkış Yap
                   </button>
                 </motion.div>
               </>
@@ -914,20 +1265,26 @@ export default function App() {
               initial={{ scale: 0.9, opacity: 0, y: 20 }}
               animate={{ scale: 1, opacity: 1, y: 0 }}
               exit={{ scale: 0.9, opacity: 0, y: 20 }}
-              className="relative w-full max-sm-w bg-white rounded-[32px] p-8 shadow-2xl"
+              className={`relative w-full max-w-[440px] rounded-[32px] p-8 shadow-2xl transition-colors border ${
+                isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-blue-50 shadow-timer'
+              }`}
             >
-              <h3 className="text-2xl font-bold text-slate-900 text-center mb-2">Günlük Hedef</h3>
-              <p className="text-slate-500 text-center mb-8 text-sm">Günde kaç soru çözmeyi hedefliyorsun?</p>
+              <h3 className={`text-2xl font-bold text-center mb-2 ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Günlük Hedef</h3>
+              <p className={`text-center mb-8 text-sm ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>Günde kaç soru çözmeyi hedefliyorsun?</p>
               
               <div className="flex items-center justify-center gap-6 mb-10">
                 <button 
                   onClick={() => setTempGoal(Math.max(5, tempGoal - 5))}
-                  className="w-12 h-12 bg-slate-100 rounded-2xl flex items-center justify-center text-slate-600 active:scale-90"
+                  className={`w-12 h-12 rounded-2xl flex items-center justify-center transition-all active:scale-90 border ${
+                    isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-100' : 'bg-slate-100 border-slate-100 text-slate-600'
+                  }`}
                 >-</button>
                 <span className="text-5xl font-black text-blue-600 w-24 text-center">{tempGoal}</span>
                 <button 
                   onClick={() => setTempGoal(Math.min(200, tempGoal + 5))}
-                  className="w-12 h-12 bg-slate-100 rounded-2xl flex items-center justify-center text-slate-600 active:scale-90"
+                  className={`w-12 h-12 rounded-2xl flex items-center justify-center transition-all active:scale-90 border ${
+                    isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-100' : 'bg-slate-100 border-slate-100 text-slate-600'
+                  }`}
                 >+</button>
               </div>
 
@@ -937,7 +1294,9 @@ export default function App() {
                   localStorage.setItem('studyflow_goal', tempGoal.toString());
                   setIsGoalModalOpen(false);
                 }}
-                className="w-full h-14 bg-blue-600 text-white font-bold rounded-2xl shadow-lg shadow-blue-200 hover:bg-blue-700 transition-all active:scale-95"
+                className={`w-full h-14 bg-blue-600 text-white font-bold rounded-2xl shadow-lg hover:bg-blue-700 transition-all active:scale-95 ${
+                  isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-200'
+                }`}
               >
                 Kaydet
               </button>
@@ -966,14 +1325,18 @@ export default function App() {
       </AnimatePresence>
 
       {/* Bottom Nav Bar */}
-      <nav className="fixed bottom-0 left-0 w-full h-24 bg-white/90 backdrop-blur-md z-40 px-8 flex items-center justify-around border-t border-slate-100 shadow-nav rounded-t-[32px]">
+      <nav className={`fixed bottom-0 left-0 w-full h-24 backdrop-blur-md z-40 px-8 flex items-center justify-around border-t shadow-nav rounded-t-[32px] transition-colors ${
+        isDarkMode ? 'bg-slate-950/90 border-slate-800 shadow-slate-950/50' : 'bg-white/90 border-slate-100 shadow-nav'
+      }`}>
         <button 
           onClick={() => setCurrentView('TIMER')}
           className={`flex flex-col items-center gap-1 transition-all ${
-            currentView === 'TIMER' ? 'text-blue-600' : 'text-slate-300'
+            currentView === 'TIMER' ? 'text-blue-600' : isDarkMode ? 'text-slate-600' : 'text-slate-300'
           }`}
         >
-          <div className={`p-2 rounded-xl transition-all ${currentView === 'TIMER' ? 'bg-blue-50' : ''}`}>
+          <div className={`p-2 rounded-xl transition-all ${
+            currentView === 'TIMER' ? (isDarkMode ? 'bg-blue-900/30' : 'bg-blue-50') : ''
+          }`}>
             <Timer size={24} />
           </div>
           <span className="text-[10px] font-black uppercase tracking-tighter">Sayaç</span>
@@ -982,10 +1345,12 @@ export default function App() {
         <button 
           onClick={() => setCurrentView('HISTORY')}
           className={`flex flex-col items-center gap-1 transition-all ${
-            currentView === 'HISTORY' ? 'text-blue-600' : 'text-slate-300'
+            currentView === 'HISTORY' ? 'text-blue-600' : isDarkMode ? 'text-slate-600' : 'text-slate-300'
           }`}
         >
-          <div className={`p-2 rounded-xl transition-all ${currentView === 'HISTORY' ? 'bg-blue-50' : ''}`}>
+          <div className={`p-2 rounded-xl transition-all ${
+            currentView === 'HISTORY' ? (isDarkMode ? 'bg-blue-900/30' : 'bg-blue-50') : ''
+          }`}>
             <HistoryIcon size={24} />
           </div>
           <span className="text-[10px] font-black uppercase tracking-tighter">Geçmiş</span>
@@ -994,10 +1359,12 @@ export default function App() {
         <button 
           onClick={() => setCurrentView('STATS')}
           className={`flex flex-col items-center gap-1 transition-all ${
-            currentView === 'STATS' ? 'text-blue-600' : 'text-slate-300'
+            currentView === 'STATS' ? 'text-blue-600' : isDarkMode ? 'text-slate-600' : 'text-slate-300'
           }`}
         >
-          <div className={`p-2 rounded-xl transition-all ${currentView === 'STATS' ? 'bg-blue-50' : ''}`}>
+          <div className={`p-2 rounded-xl transition-all ${
+            currentView === 'STATS' ? (isDarkMode ? 'bg-blue-900/30' : 'bg-blue-50') : ''
+          }`}>
             <BarChart3 size={24} />
           </div>
           <span className="text-[10px] font-black uppercase tracking-tighter">İstatistik</span>
@@ -1008,8 +1375,12 @@ export default function App() {
 
       {/* Decorative Background Elements */}
       <div className="fixed inset-0 -z-50 pointer-events-none overflow-hidden">
-        <div className="absolute top-[-10%] right-[-5%] w-96 h-96 rounded-full bg-blue-100/40 blur-3xl opacity-50"></div>
-        <div className="absolute bottom-[-10%] left-[-5%] w-80 h-80 rounded-full bg-blue-50/60 blur-3xl opacity-50"></div>
+        <div className={`absolute top-[-10%] right-[-5%] w-96 h-96 rounded-full blur-3xl opacity-50 transition-colors ${
+          isDarkMode ? 'bg-blue-900/20' : 'bg-blue-100/40'
+        }`}></div>
+        <div className={`absolute bottom-[-10%] left-[-5%] w-80 h-80 rounded-full blur-3xl opacity-50 transition-colors ${
+          isDarkMode ? 'bg-blue-900/10' : 'bg-blue-50/60'
+        }`}></div>
       </div>
     </div>
   );
