@@ -1,0 +1,6 @@
+{
+  "name": "StudyFlow",
+  "description": "A focus-oriented study timer and progress tracker with Turkish educational support.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": []
+}
