@@ -110,6 +110,7 @@ export default function App() {
   const [dragMoved, setDragMoved] = useState(false);
   const [startX, setStartX] = useState(0);
   const [scrollLeftState, setScrollLeftState] = useState(0);
+  const [wakeLock, setWakeLock] = useState<any>(null);
 
   // --- Persistence ---
   const saveStats = (history: HistoryItem[]) => {
@@ -317,6 +318,40 @@ export default function App() {
       clearInterval(interval);
     }
     return () => clearInterval(interval);
+  }, [isActive]);
+
+  // --- Wake Lock Management ---
+  const requestWakeLock = async () => {
+    if ('wakeLock' in navigator) {
+      try {
+        const lock = await (navigator as any).wakeLock.request('screen');
+        setWakeLock(lock);
+        console.log('Wake Lock is active');
+      } catch (err: any) {
+        console.error(`${err.name}, ${err.message}`);
+      }
+    }
+  };
+
+  const releaseWakeLock = () => {
+    if (wakeLock !== null) {
+      wakeLock.release().then(() => {
+        setWakeLock(null);
+        console.log('Wake Lock released');
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (isActive) {
+      requestWakeLock();
+    } else {
+      releaseWakeLock();
+    }
+
+    return () => {
+      releaseWakeLock();
+    };
   }, [isActive]);
 
   const handleToggle = () => {
