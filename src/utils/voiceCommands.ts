@@ -1,40 +1,36 @@
 import type { KaldiRecognizer, Model } from 'vosk-browser';
 
 export type VoiceEngineMode = 'vosk' | 'webspeech';
+export type VoiceActionCommand = 'basla' | 'cozdum' | 'tamam';
 
 const BASE_URL = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/';
 const VOSK_MODEL_URL = `${BASE_URL}models/vosk-model-small-tr-0.3.tar.gz`;
-
-const VOSK_GRAMMAR_WORDS = [
-  'başla',
-  'başlat',
-  'dur',
-  'durdur',
-  'çözdüm',
-  'tamam',
-  'bitir',
-  'türkçe',
-  'matematik',
-  'fen',
-  'bilimleri',
-  'inkılap',
-  'tarihi',
-  'din',
-  'kültürü',
-  'sosyal',
-  'bilgiler',
-  'fizik',
-  'kimya',
-  'biyoloji',
-  'ingilizce',
-  '[unk]',
-];
 
 const VOICE_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
   echoCancellation: true,
   noiseSuppression: true,
   autoGainControl: true,
   channelCount: 1,
+};
+
+const COMMAND_WORD_TO_ACTION: Record<string, VoiceActionCommand> = {
+  başla: 'basla',
+  başlat: 'basla',
+  dur: 'cozdum',
+  durdur: 'cozdum',
+  çözdüm: 'cozdum',
+  tamam: 'tamam',
+  bitir: 'tamam',
+};
+
+const MIN_WORD_CONFIDENCE: Record<string, number> = {
+  dur: 0.82,
+  tamam: 0.82,
+  bitir: 0.80,
+  durdur: 0.78,
+  çözdüm: 0.75,
+  başla: 0.75,
+  başlat: 0.75,
 };
 
 let cachedModel: Model | null = null;
@@ -197,12 +193,32 @@ function cleanupAudioGraph(): void {
   }
 }
 
+function normalizeTokens(rawText: string): string[] {
+  return rawText
+    .toLocaleLowerCase('tr-TR')
+    .replace(/[.,!?;:'"()]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0 && token !== '[unk]');
+}
+
+function computeRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / samples.length);
+}
+
 export async function startVoskVoiceListening(options: {
-  onTranscript: (text: string) => boolean;
+  onCommand: (command: VoiceActionCommand) => void;
+  onSubjectText?: (text: string) => void;
   onStatus?: (text: string) => void;
   onError?: (message: string) => void;
 }): Promise<void> {
-  const { onTranscript, onStatus, onError } = options;
+  const { onCommand, onSubjectText, onStatus, onError } = options;
   await stopVoskVoiceListening();
   const sessionId = ++activeSessionId;
 
@@ -233,49 +249,37 @@ export async function startVoskVoiceListening(options: {
       return;
     }
 
-    let recognizer: KaldiRecognizer;
-    try {
-      recognizer = new model.KaldiRecognizer(
-        audioContext.sampleRate,
-        JSON.stringify(VOSK_GRAMMAR_WORDS)
-      );
-    } catch {
-      recognizer = new model.KaldiRecognizer(audioContext.sampleRate);
-    }
+    // Use open-vocabulary Turkish recognition rather than a closed grammar list so
+    // non-command speech and ambient noises are not force-mapped onto commands.
+    // Only act on finalized results for standalone command words with high confidence.
+    const recognizer = new model.KaldiRecognizer(audioContext.sampleRate);
+    recognizer.setWords(true);
 
-    let processedTokenCount = 0;
+    recognizer.on('result', (message) => {
+      if (sessionId !== activeSessionId || message.event !== 'result') return;
 
-    const handleTokens = (rawText: string, isFinal: boolean) => {
-      if (sessionId !== activeSessionId) return;
-      const tokens = rawText
-        .toLocaleLowerCase('tr-TR')
-        .trim()
-        .split(/\s+/)
-        .filter((token) => token.length > 0 && token !== '[unk]');
+      const tokens = normalizeTokens(message.result?.text ?? '');
+      if (tokens.length === 0 || tokens.length > 3) {
+        return;
+      }
 
-      const newTokens = tokens.slice(processedTokenCount);
-      if (newTokens.length > 0) {
-        const matched = onTranscript(newTokens.join(' '));
-        if (matched) {
-          processedTokenCount = tokens.length;
+      if (tokens.length === 1) {
+        const token = tokens[0];
+        const command = COMMAND_WORD_TO_ACTION[token];
+        if (command) {
+          const wordInfos = Array.isArray(message.result?.result) ? message.result.result : [];
+          const matchedInfo = wordInfos.find(
+            (w) => w.word.toLocaleLowerCase('tr-TR') === token
+          );
+          const minConf = MIN_WORD_CONFIDENCE[token] ?? 0.75;
+          if (!matchedInfo || typeof matchedInfo.conf !== 'number' || matchedInfo.conf >= minConf) {
+            onCommand(command);
+          }
+          return;
         }
       }
 
-      if (isFinal) {
-        processedTokenCount = 0;
-      }
-    };
-
-    recognizer.on('partialresult', (message) => {
-      if (message.event === 'partialresult') {
-        handleTokens(message.result?.partial ?? '', false);
-      }
-    });
-
-    recognizer.on('result', (message) => {
-      if (message.event === 'result') {
-        handleTokens(message.result?.text ?? '', true);
-      }
+      onSubjectText?.(tokens.join(' '));
     });
 
     recognizer.on('error', (message) => {
@@ -291,11 +295,49 @@ export async function startVoskVoiceListening(options: {
     const silentGain = audioContext.createGain();
     silentGain.gain.value = 0;
 
+    // Adaptive RMS voice-activity gate with a 3-chunk pre-roll buffer and fast 550ms
+    // hangover so finalized results arrive promptly while ignoring ambient sounds.
+    const preRoll: Float32Array[] = [];
+    let noiseFloorRms = 0.006;
+    let lastSpeechAt = 0;
+    let gateOpen = false;
+
     processor.onaudioprocess = (event) => {
       if (sessionId !== activeSessionId || !activeRecognizer) return;
       try {
-        const channelData = event.inputBuffer.getChannelData(0);
-        activeRecognizer.acceptWaveformFloat(channelData, audioContext.sampleRate);
+        const input = event.inputBuffer.getChannelData(0);
+        const rms = computeRms(input);
+        const now = Date.now();
+        const threshold = Math.max(0.01, noiseFloorRms * 2.6);
+
+        if (rms < threshold && !gateOpen) {
+          noiseFloorRms = Math.min(0.05, Math.max(0.002, noiseFloorRms * 0.92 + rms * 0.08));
+        }
+
+        if (rms >= threshold) {
+          lastSpeechAt = now;
+          if (!gateOpen) {
+            gateOpen = true;
+            for (const buffered of preRoll) {
+              activeRecognizer.acceptWaveformFloat(buffered, audioContext.sampleRate);
+            }
+            preRoll.length = 0;
+          }
+        }
+
+        if (gateOpen) {
+          if (now - lastSpeechAt <= 550) {
+            activeRecognizer.acceptWaveformFloat(input, audioContext.sampleRate);
+          } else {
+            gateOpen = false;
+            activeRecognizer.retrieveFinalResult();
+          }
+        } else {
+          preRoll.push(new Float32Array(input));
+          if (preRoll.length > 3) {
+            preRoll.shift();
+          }
+        }
       } catch (err) {
         console.warn('Vosk waveform processing error:', err);
       }

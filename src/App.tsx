@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { BarChart, Bar, XAxis, ResponsiveContainer, Cell, LabelList } from 'recharts';
 import {
+  VoiceActionCommand,
   VoiceEngineMode,
   startVoskVoiceListening,
   stopVoskVoiceListening,
@@ -275,37 +276,50 @@ export default function App() {
     }
   };
 
-  const handleVoiceTranscript = (rawText: string): boolean => {
+  const matchSubjectFromText = (rawText: string): boolean => {
     const transcript = rawText.toLocaleLowerCase('tr-TR').trim();
     if (!transcript) return false;
+    const words = transcript.split(/\s+/).filter(Boolean);
+    const subjectsList = getSubjects();
 
+    for (const sub of subjectsList) {
+      const subName = sub.name.toLocaleLowerCase('tr-TR');
+      const parts = subName.split(/\s+/).filter((part) => part.length >= 3 && !part.includes('.'));
+      if (transcript === subName || parts.some((part) => words.includes(part))) {
+        setSelectedSubject(sub.name);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const handleWebSpeechTranscript = (rawText: string): boolean => {
+    const transcript = rawText
+      .toLocaleLowerCase('tr-TR')
+      .replace(/[.,!?;:'"()]/g, ' ')
+      .trim();
+    if (!transcript) return false;
+
+    const words = transcript.split(/\s+/).filter(Boolean);
     let matched = false;
-    if (transcript.includes('tamam') || transcript.includes('bitir')) {
+    if (words.some((w) => w === 'tamam' || w === 'bitir')) {
       executeVoiceAction('tamam');
       matched = true;
-    } else if (transcript.includes('dur') || transcript.includes('çözdüm')) {
+    } else if (words.some((w) => w === 'dur' || w === 'durdur' || w === 'çözdüm')) {
       executeVoiceAction('cozdum');
       matched = true;
-    } else if (transcript.includes('başla')) {
+    } else if (words.some((w) => w === 'başla' || w === 'başlat')) {
       executeVoiceAction('basla');
       matched = true;
     }
 
-    const subjectsList = getSubjects();
-    for (const sub of subjectsList) {
-      const subName = sub.name.toLocaleLowerCase('tr-TR');
-      const parts = subName.split(/\s+/).filter((part) => part.length >= 3 && !part.includes('.'));
-      if (transcript.includes(subName) || parts.some((part) => transcript.includes(part))) {
-        setSelectedSubject(sub.name);
-        matched = true;
-        break;
-      }
+    if (matchSubjectFromText(transcript)) {
+      matched = true;
     }
-
     return matched;
   };
 
-  // Voice Recognition Logic (Vosk offline grammar + Web Speech API fallback)
+  // Voice Recognition Logic (Vosk open-vocabulary + confidence/RMS gate + Web Speech fallback)
   useEffect(() => {
     let cancelled = false;
     let recognition: any = null;
@@ -319,9 +333,13 @@ export default function App() {
 
     if (voiceEngine === 'vosk') {
       startVoskVoiceListening({
-        onTranscript: (text) => {
-          if (cancelled) return false;
-          return handleVoiceTranscript(text);
+        onCommand: (command: VoiceActionCommand) => {
+          if (cancelled) return;
+          executeVoiceAction(command);
+        },
+        onSubjectText: (text) => {
+          if (cancelled) return;
+          matchSubjectFromText(text);
         },
         onStatus: (text) => {
           if (!cancelled) {
@@ -367,7 +385,7 @@ export default function App() {
           combinedTranscript += ` ${result[j].transcript}`;
         }
       }
-      handleVoiceTranscript(combinedTranscript);
+      handleWebSpeechTranscript(combinedTranscript);
     };
 
     recognition.onerror = (event: any) => {
@@ -896,7 +914,7 @@ export default function App() {
               <h3 className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Sesli Komut</h3>
               <p className={`text-xs ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
                 {voiceEngine === 'vosk'
-                  ? 'Vosk Türkçe • Çevrimdışı & Kısıtlı Komut'
+                  ? 'Vosk Türkçe • Çevrimdışı & Akıllı Filtre'
                   : 'Tarayıcı Ses Tanıma • İnternetli'}
               </p>
             </div>
