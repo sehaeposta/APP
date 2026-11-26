@@ -19,19 +19,40 @@ const COMMAND_WORD_TO_ACTION: Record<string, VoiceActionCommand> = {
   dur: 'cozdum',
   durdur: 'cozdum',
   çözdüm: 'cozdum',
+  çözüldü: 'cozdum',
+  çözdü: 'cozdum',
+  çözdün: 'cozdum',
   tamam: 'tamam',
   bitir: 'tamam',
+  bitti: 'tamam',
 };
 
 const MIN_WORD_CONFIDENCE: Record<string, number> = {
   dur: 0.82,
   tamam: 0.82,
-  bitir: 0.80,
-  durdur: 0.78,
-  çözdüm: 0.75,
+  bitir: 0.78,
+  bitti: 0.78,
+  durdur: 0.75,
+  çözdüm: 0.72,
+  çözüldü: 0.72,
+  çözdü: 0.74,
+  çözdün: 0.74,
   başla: 0.75,
   başlat: 0.75,
 };
+
+// Distinctive multi-syllable commands can trigger quickly from partial results
+// (after 2 consecutive ~64ms frames) while short "dur"/"tamam" wait for final result.
+const PARTIAL_SAFE_WORDS = new Set([
+  'çözdüm',
+  'çözüldü',
+  'çözdü',
+  'çözdün',
+  'durdur',
+  'başla',
+  'başlat',
+  'bitir',
+]);
 
 let cachedModel: Model | null = null;
 let modelLoadPromise: Promise<Model> | null = null;
@@ -251,12 +272,47 @@ export async function startVoskVoiceListening(options: {
 
     // Use open-vocabulary Turkish recognition rather than a closed grammar list so
     // non-command speech and ambient noises are not force-mapped onto commands.
-    // Only act on finalized results for standalone command words with high confidence.
     const recognizer = new model.KaldiRecognizer(audioContext.sampleRate);
     recognizer.setWords(true);
 
+    let pendingPartialWord: string | null = null;
+    let utteranceTriggered = false;
+
+    recognizer.on('partialresult', (message) => {
+      if (sessionId !== activeSessionId || message.event !== 'partialresult') return;
+      if (utteranceTriggered) return;
+
+      const tokens = normalizeTokens(message.result?.partial ?? '');
+      if (tokens.length !== 1) {
+        pendingPartialWord = null;
+        return;
+      }
+
+      const token = tokens[0];
+      if (!PARTIAL_SAFE_WORDS.has(token)) {
+        pendingPartialWord = null;
+        return;
+      }
+
+      if (pendingPartialWord === token) {
+        const command = COMMAND_WORD_TO_ACTION[token];
+        if (command) {
+          utteranceTriggered = true;
+          pendingPartialWord = null;
+          onCommand(command);
+        }
+      } else {
+        pendingPartialWord = token;
+      }
+    });
+
     recognizer.on('result', (message) => {
       if (sessionId !== activeSessionId || message.event !== 'result') return;
+      const wasTriggered = utteranceTriggered;
+      utteranceTriggered = false;
+      pendingPartialWord = null;
+
+      if (wasTriggered) return;
 
       const tokens = normalizeTokens(message.result?.text ?? '');
       if (tokens.length === 0 || tokens.length > 3) {
@@ -290,13 +346,13 @@ export async function startVoskVoiceListening(options: {
     });
 
     const source = audioContext.createMediaStreamSource(stream);
-    const bufferSize = audioContext.sampleRate <= 24000 ? 2048 : 4096;
+    const bufferSize = audioContext.sampleRate <= 24000 ? 1024 : 2048;
     const processor = audioContext.createScriptProcessor(bufferSize, 1, 1);
     const silentGain = audioContext.createGain();
     silentGain.gain.value = 0;
 
-    // Adaptive RMS voice-activity gate with a 3-chunk pre-roll buffer and fast 550ms
-    // hangover so finalized results arrive promptly while ignoring ambient sounds.
+    // Adaptive RMS voice-activity gate with a 4-chunk pre-roll buffer (~256ms) and
+    // fast 380ms hangover so partial/final results respond rapidly while rejecting noise.
     const preRoll: Float32Array[] = [];
     let noiseFloorRms = 0.006;
     let lastSpeechAt = 0;
@@ -326,15 +382,16 @@ export async function startVoskVoiceListening(options: {
         }
 
         if (gateOpen) {
-          if (now - lastSpeechAt <= 550) {
+          if (now - lastSpeechAt <= 380) {
             activeRecognizer.acceptWaveformFloat(input, audioContext.sampleRate);
           } else {
             gateOpen = false;
+            pendingPartialWord = null;
             activeRecognizer.retrieveFinalResult();
           }
         } else {
           preRoll.push(new Float32Array(input));
-          if (preRoll.length > 3) {
+          if (preRoll.length > 4) {
             preRoll.shift();
           }
         }

@@ -302,10 +302,20 @@ export default function App() {
 
     const words = transcript.split(/\s+/).filter(Boolean);
     let matched = false;
-    if (words.some((w) => w === 'tamam' || w === 'bitir')) {
+    if (words.some((w) => w === 'tamam' || w === 'bitir' || w === 'bitti')) {
       executeVoiceAction('tamam');
       matched = true;
-    } else if (words.some((w) => w === 'dur' || w === 'durdur' || w === 'çözdüm')) {
+    } else if (
+      words.some(
+        (w) =>
+          w === 'dur' ||
+          w === 'durdur' ||
+          w === 'çözdüm' ||
+          w === 'çözüldü' ||
+          w === 'çözdü' ||
+          w === 'çözdün'
+      )
+    ) {
       executeVoiceAction('cozdum');
       matched = true;
     } else if (words.some((w) => w === 'başla' || w === 'başlat')) {
@@ -972,6 +982,9 @@ export default function App() {
             <span className={`px-3 py-1 border rounded-lg text-xs font-bold shadow-sm ${
               isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'
             }`}>"Çözdüm"</span>
+            <span className={`px-3 py-1 border rounded-lg text-xs font-bold shadow-sm ${
+              isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'
+            }`}>"Çözüldü"</span>
           </div>
         </div>
         <div>
