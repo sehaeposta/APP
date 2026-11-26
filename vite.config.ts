@@ -12,6 +12,23 @@ export default defineConfig(({ mode }) => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        workbox: {
+          maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
+          globIgnores: ['models/**'],
+          runtimeCaching: [
+            {
+              urlPattern: /\/models\/.*\.tar\.gz$/,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'vosk-models-cache',
+                expiration: {
+                  maxEntries: 2,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+              },
+            },
+          ],
+        },
         includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'mask-icon.svg'],
         manifest: {
           name: 'StudyFlow',

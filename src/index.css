@@ -49,3 +49,31 @@
   scrollbar-width: none;  /* Firefox */
 }
 
+.mobile-landscape-only {
+  display: none;
+}
+
+@media (orientation: landscape) and (max-height: 540px) and (max-width: 1024px) {
+  .timer-active .mobile-landscape-hide {
+    display: none !important;
+  }
+
+  .timer-active .timer-motion-wrapper {
+    transform: none !important;
+  }
+
+  .timer-active .mobile-landscape-only {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .landscape-stopwatch-main {
+    font-size: clamp(3.5rem, min(20vw, 46dvh), 11rem);
+  }
+
+  .landscape-stopwatch-sub {
+    font-size: clamp(1.5rem, min(8vw, 18dvh), 4.5rem);
+  }
+}
+

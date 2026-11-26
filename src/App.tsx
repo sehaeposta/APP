@@ -34,6 +34,11 @@ import {
   Sun
 } from 'lucide-react';
 import { BarChart, Bar, XAxis, ResponsiveContainer, Cell, LabelList } from 'recharts';
+import {
+  VoiceEngineMode,
+  startVoskVoiceListening,
+  stopVoskVoiceListening,
+} from './utils/voiceCommands';
 
 // --- Types ---
 type View = 'TIMER' | 'HISTORY' | 'STATS' | 'GRADE_SELECT' | 'SUBJECT_SELECT' | 'USER_REGISTRATION';
@@ -101,6 +106,8 @@ export default function App() {
 
   const [selectedSubject, setSelectedSubject] = useState<string | null>(null);
   const [isVoiceMode, setIsVoiceMode] = useState(false);
+  const [voiceEngine, setVoiceEngine] = useState<VoiceEngineMode>('vosk');
+  const [voiceStatus, setVoiceStatus] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
   const [isGoalModalOpen, setIsGoalModalOpen] = useState(false);
@@ -167,6 +174,8 @@ export default function App() {
   const [time, setTime] = useState(0);
   const [isActive, setIsActive] = useState(false);
   const [laps, setLaps] = useState<Array<{ time: number, subject: string }>>([]);
+  const [sessionStartTime, setSessionStartTime] = useState<number | null>(null);
+  const [sessionTotalMs, setSessionTotalMs] = useState(0);
   
   // Refs
   const startTimeRef = useRef<number>(0);
@@ -233,85 +242,199 @@ export default function App() {
   };
 
   const currentSubjects = getSubjects();
-  
-  // Voice Recognition Logic
+  const lastVoiceTriggerRef = useRef<number>(0);
+
+  const executeVoiceAction = (action: 'basla' | 'dur' | 'cozdum' | 'tamam') => {
+    const now = Date.now();
+    if (now - lastVoiceTriggerRef.current < 850) return;
+
+    if (action === 'basla') {
+      if (!stateRef.current.isActive) {
+        lastVoiceTriggerRef.current = now;
+        setIsActive(true);
+      }
+      return;
+    }
+
+    if (action === 'dur' || action === 'cozdum') {
+      if (stateRef.current.isActive || stateRef.current.time > 0) {
+        lastVoiceTriggerRef.current = now;
+        const currentTime = stateRef.current.time;
+        setIsActive(false);
+        if (currentTime > 0) {
+          setLaps((prev) => [{ time: currentTime, subject: stateRef.current.selectedSubject || 'Genel' }, ...prev]);
+        }
+        setTime(0);
+      }
+      return;
+    }
+
+    if (action === 'tamam') {
+      lastVoiceTriggerRef.current = now;
+      handleComplete();
+    }
+  };
+
+  const handleVoiceTranscript = (rawText: string): boolean => {
+    const transcript = rawText.toLocaleLowerCase('tr-TR').trim();
+    if (!transcript) return false;
+
+    let matched = false;
+    if (transcript.includes('tamam') || transcript.includes('bitir')) {
+      executeVoiceAction('tamam');
+      matched = true;
+    } else if (transcript.includes('dur') || transcript.includes('çözdüm')) {
+      executeVoiceAction('cozdum');
+      matched = true;
+    } else if (transcript.includes('başla')) {
+      executeVoiceAction('basla');
+      matched = true;
+    }
+
+    const subjectsList = getSubjects();
+    for (const sub of subjectsList) {
+      const subName = sub.name.toLocaleLowerCase('tr-TR');
+      const parts = subName.split(/\s+/).filter((part) => part.length >= 3 && !part.includes('.'));
+      if (transcript.includes(subName) || parts.some((part) => transcript.includes(part))) {
+        setSelectedSubject(sub.name);
+        matched = true;
+        break;
+      }
+    }
+
+    return matched;
+  };
+
+  // Voice Recognition Logic (Vosk offline grammar + Web Speech API fallback)
   useEffect(() => {
+    let cancelled = false;
     let recognition: any = null;
-    
-    if (isVoiceMode && ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window)) {
-      const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-      recognition = new SpeechRecognition();
-      recognition.lang = 'tr-TR';
-      recognition.continuous = true;
-      recognition.interimResults = true;
+    let restartTimer: number | undefined;
 
-      recognition.onresult = (event: any) => {
-        let transcript = '';
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          transcript += event.results[i][0].transcript;
-        }
-        transcript = transcript.toLowerCase().trim();
-        
-        if (transcript.includes('başla')) {
-          setIsActive(true);
-        } else if (transcript.includes('dur')) {
-          setIsActive(false);
-          setLaps(prev => {
-            const currentTime = stateRef.current.time;
-            if (currentTime > 0) return [{ time: currentTime, subject: stateRef.current.selectedSubject || 'Genel' }, ...prev];
-            return prev;
-          });
-          setTime(0);
-        } else if (transcript.includes('tamam') || transcript.includes('bitir')) {
-          handleComplete();
-        }
+    if (!isVoiceMode) {
+      stopVoskVoiceListening();
+      setVoiceStatus(null);
+      return;
+    }
 
-        // Voice Subject Switching
-        const subjectsList = getSubjects();
-        for (const sub of subjectsList) {
-          const subName = sub.name.toLowerCase();
-          if (transcript.includes(subName)) {
-            setSelectedSubject(sub.name);
-            break;
+    if (voiceEngine === 'vosk') {
+      startVoskVoiceListening({
+        onTranscript: (text) => {
+          if (cancelled) return false;
+          return handleVoiceTranscript(text);
+        },
+        onStatus: (text) => {
+          if (!cancelled) {
+            setVoiceStatus({ type: 'info', text });
           }
+        },
+        onError: (errMessage) => {
+          if (cancelled) return;
+          setVoiceStatus({ type: 'error', text: errMessage });
+          setIsVoiceMode(false);
+        },
+      }).catch(() => {
+        // Handled by onError callback
+      });
+
+      return () => {
+        cancelled = true;
+        stopVoskVoiceListening();
+      };
+    }
+
+    if (!('SpeechRecognition' in window || 'webkitSpeechRecognition' in window)) {
+      setVoiceStatus({
+        type: 'error',
+        text: 'Bu tarayıcı Web Speech API desteklemiyor. Çevrimdışı Vosk modunu seçebilirsiniz.',
+      });
+      setIsVoiceMode(false);
+      return;
+    }
+
+    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    recognition = new SpeechRecognition();
+    recognition.lang = 'tr-TR';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 3;
+
+    recognition.onresult = (event: any) => {
+      let combinedTranscript = '';
+      for (let i = event.resultIndex; i < event.results.length; ++i) {
+        const result = event.results[i];
+        for (let j = 0; j < result.length; j++) {
+          combinedTranscript += ` ${result[j].transcript}`;
         }
-      };
+      }
+      handleVoiceTranscript(combinedTranscript);
+    };
 
-      recognition.onerror = (event: any) => {
-        if (event.error === 'no-speech' || event.error === 'network') return;
-        console.error("Speech Recognition Error:", event.error);
-        if (event.error === 'not-allowed') setIsVoiceMode(false);
-      };
+    recognition.onerror = (event: any) => {
+      if (event.error === 'no-speech') return;
+      console.error('Speech Recognition Error:', event.error);
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        setVoiceStatus({ type: 'error', text: 'Mikrofon izni verilmedi.' });
+        setIsVoiceMode(false);
+      } else if (event.error === 'audio-capture') {
+        setVoiceStatus({ type: 'error', text: 'Mikrofon bulunamadı veya kullanılamıyor.' });
+        setIsVoiceMode(false);
+      } else if (event.error === 'network') {
+        setVoiceStatus({
+          type: 'error',
+          text: 'Tarayıcı ses servisine bağlanılamadı. Çevrimdışı Vosk modunu kullanın.',
+        });
+      }
+    };
 
-      recognition.onend = () => {
-        if (isVoiceMode && recognition) {
+    recognition.onend = () => {
+      if (!cancelled && isVoiceMode && recognition) {
+        restartTimer = window.setTimeout(() => {
+          if (cancelled) return;
           try {
             recognition.start();
-          } catch (e) {
-            // Already started or other benign error
+          } catch {
+            // Already started or stopped during unmount
           }
-        }
-      };
+        }, 120);
+      }
+    };
 
+    try {
       recognition.start();
+      setVoiceStatus({ type: 'info', text: 'Tarayıcı ses tanıma aktif (İnternet gerektirir)' });
+    } catch {
+      setVoiceStatus({ type: 'error', text: 'Ses tanıma başlatılamadı.' });
+      setIsVoiceMode(false);
     }
 
     return () => {
-      if (recognition) recognition.stop();
+      cancelled = true;
+      if (restartTimer !== undefined) window.clearTimeout(restartTimer);
+      if (recognition) {
+        try {
+          recognition.stop();
+        } catch {
+          // Ignore stop errors during cleanup
+        }
+      }
     };
-  }, [isVoiceMode]); // Dependency on voice mode
+  }, [isVoiceMode, voiceEngine]);
 
   // Timer logic - Highly accurate using timestamps
   useEffect(() => {
     let interval: any = null;
     if (isActive) {
+      const now = Date.now();
       // Set the logical start time by subtracting any accumulated time
-      startTimeRef.current = Date.now() - time;
-      
+      startTimeRef.current = now - time;
+      // Start continuous session clock on the very first "Başla" until "Tamam"
+      setSessionStartTime((prev) => prev ?? now);
+
       interval = setInterval(() => {
         // Calculate the actual elapsed time since start
-        const now = Date.now();
-        const elapsed = now - startTimeRef.current;
+        const currentNow = Date.now();
+        const elapsed = currentNow - startTimeRef.current;
         setTime(elapsed);
       }, 10);
     } else {
@@ -319,6 +442,21 @@ export default function App() {
     }
     return () => clearInterval(interval);
   }, [isActive]);
+
+  // Continuous session elapsed timer (keeps counting while individual questions are paused)
+  useEffect(() => {
+    if (sessionStartTime === null) {
+      setSessionTotalMs(0);
+      return;
+    }
+
+    setSessionTotalMs(Date.now() - sessionStartTime);
+    const interval = setInterval(() => {
+      setSessionTotalMs(Date.now() - sessionStartTime);
+    }, 50);
+
+    return () => clearInterval(interval);
+  }, [sessionStartTime]);
 
   // --- Wake Lock Management ---
   const requestWakeLock = async () => {
@@ -411,7 +549,9 @@ export default function App() {
       setLaps([]);
       setTime(0);
     }
-    
+
+    setSessionStartTime(null);
+    setSessionTotalMs(0);
     setCurrentView('STATS');
   };
 
@@ -427,6 +567,7 @@ export default function App() {
   };
 
   const timeDisplay = formatTime(time);
+  const sessionTotalDisplay = formatTime(sessionTotalMs);
   const lastLap = laps[0]?.time;
   const secondLastLap = laps[1]?.time;
   const isBetterThanPrev = (lastLap !== undefined && secondLastLap !== undefined) ? lastLap < secondLastLap : true;
@@ -614,10 +755,39 @@ export default function App() {
   };
 
   const renderTimer = () => (
-    <ViewContainer isDarkMode={isDarkMode}>
-      <div className={`rounded-[40px] p-8 shadow-timer border flex flex-col items-center transition-colors ${
-        isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-blue-50'
-      }`}>
+    <>
+      <div
+        onClick={handleToggle}
+        role="button"
+        tabIndex={0}
+        aria-label={isActive ? 'Kronometreyi durdur' : 'Kronometreyi başlat'}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            handleToggle();
+          }
+        }}
+        className={`mobile-landscape-only fixed inset-0 z-50 w-screen h-dvh select-none cursor-pointer transition-colors ${
+          isDarkMode ? 'bg-slate-950 text-white' : 'bg-surface-bg text-slate-900'
+        }`}
+      >
+        <div className="flex items-baseline justify-center tabular-nums px-4">
+          <span className="landscape-stopwatch-main font-bold tracking-tighter leading-none">
+            {timeDisplay.main}
+          </span>
+          <span className={`landscape-stopwatch-sub font-bold ml-1.5 leading-none ${
+            isDarkMode ? 'text-slate-500' : 'text-slate-400'
+          }`}>
+            {timeDisplay.sub}
+          </span>
+        </div>
+      </div>
+
+      <div className="mobile-landscape-hide">
+        <ViewContainer isDarkMode={isDarkMode}>
+          <div className={`rounded-[40px] p-8 shadow-timer border flex flex-col items-center transition-colors ${
+            isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-blue-50'
+          }`}>
         <div className="relative w-64 h-64 flex items-center justify-center mb-10">
           <svg className="absolute inset-0 w-full h-full -rotate-90">
             <circle
@@ -642,22 +812,42 @@ export default function App() {
               strokeLinecap="round"
             />
           </svg>
+          {!isActive && (
+            <div
+              aria-label="Toplam geçen süre"
+              className={`absolute top-6 flex items-center gap-1.5 px-3 py-1 rounded-full border tabular-nums ${
+                isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50 border-slate-100'
+              }`}
+            >
+              <span className={`text-[9px] font-bold uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+                TOPLAM
+              </span>
+              <span className={`text-[10px] font-bold ${isDarkMode ? 'text-slate-300' : 'text-slate-600'}`}>
+                {sessionTotalDisplay.full}
+              </span>
+            </div>
+          )}
           <div className="flex items-baseline relative z-10">
             <span className={`text-7xl font-bold tracking-tighter ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{timeDisplay.main}</span>
             <span className={`text-2xl font-bold ml-1 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>{timeDisplay.sub}</span>
           </div>
-          <div className={`absolute bottom-6 flex items-center gap-1.5 px-3 py-1 rounded-full border ${
-            isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50 border-slate-100'
-          }`}>
-            <span className={`text-[10px] font-bold ${isDarkMode ? 'text-slate-400' : 'text-slate-400'}`}>
-              {lastLapDisplay ? lastLapDisplay.full : '00:00.00'}
-            </span>
-            {lastLap && secondLastLap && (
-              isBetterThanPrev 
-                ? <ArrowDown size={14} className="text-green-500 stroke-[3px]" />
-                : <motion.div animate={{ rotate: 180 }}><ArrowDown size={14} className="text-red-500 stroke-[3px]" /></motion.div>
-            )}
-          </div>
+          {!isActive && (
+            <div
+              aria-label="Son tur süresi"
+              className={`absolute bottom-6 flex items-center gap-1.5 px-3 py-1 rounded-full border tabular-nums ${
+                isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50 border-slate-100'
+              }`}
+            >
+              <span className={`text-[10px] font-bold ${isDarkMode ? 'text-slate-400' : 'text-slate-400'}`}>
+                {lastLapDisplay ? lastLapDisplay.full : '00:00.00'}
+              </span>
+              {lastLap && secondLastLap && (
+                isBetterThanPrev 
+                  ? <ArrowDown size={14} className="text-green-500 stroke-[3px]" />
+                  : <motion.div animate={{ rotate: 180 }}><ArrowDown size={14} className="text-red-500 stroke-[3px]" /></motion.div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="w-full space-y-4">
@@ -692,26 +882,60 @@ export default function App() {
         </div>
       </div>
 
-      <div className={`mt-8 backdrop-blur-sm rounded-3xl p-6 border flex items-center justify-between shadow-sm transition-colors ${
+      <div className={`mt-8 backdrop-blur-sm rounded-3xl p-6 border shadow-sm transition-colors ${
         isDarkMode ? 'bg-slate-900/60 border-slate-800' : 'bg-white/50 border-white'
       }`}>
-        <div className="flex items-center gap-4">
-          <div className={`w-12 h-12 rounded-2xl flex items-center justify-center text-blue-600 shadow-sm ${
-            isDarkMode ? 'bg-slate-800' : 'bg-white'
-          }`}>
-            <Mic size={24} />
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-4">
+            <div className={`w-12 h-12 rounded-2xl flex items-center justify-center text-blue-600 shadow-sm ${
+              isDarkMode ? 'bg-slate-800' : 'bg-white'
+            }`}>
+              <Mic size={24} />
+            </div>
+            <div>
+              <h3 className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Sesli Komut</h3>
+              <p className={`text-xs ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                {voiceEngine === 'vosk'
+                  ? 'Vosk Türkçe • Çevrimdışı & Kısıtlı Komut'
+                  : 'Tarayıcı Ses Tanıma • İnternetli'}
+              </p>
+            </div>
           </div>
-          <div>
-            <h3 className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Sesli Komut</h3>
-            <p className={`text-xs ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>Uygulamayı sesinle kontrol et</p>
-          </div>
+          <button 
+            onClick={() => setIsVoiceMode(!isVoiceMode)}
+            className={`w-14 h-8 rounded-full transition-all relative ${isVoiceMode ? 'bg-blue-600' : 'bg-slate-200'}`}
+          >
+            <div className={`absolute top-1 w-6 h-6 bg-white rounded-full transition-all ${isVoiceMode ? 'left-7' : 'left-1'}`}></div>
+          </button>
         </div>
-        <button 
-          onClick={() => setIsVoiceMode(!isVoiceMode)}
-          className={`w-14 h-8 rounded-full transition-all relative ${isVoiceMode ? 'bg-blue-600' : 'bg-slate-200'}`}
-        >
-          <div className={`absolute top-1 w-6 h-6 bg-white rounded-full transition-all ${isVoiceMode ? 'left-7' : 'left-1'}`}></div>
-        </button>
+
+        <div className={`mt-4 pt-4 border-t flex items-center justify-between gap-2 ${
+          isDarkMode ? 'border-slate-800' : 'border-slate-100'
+        }`}>
+          <span className={`text-[11px] font-semibold ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+            Ses Motoru
+          </span>
+          <button
+            onClick={() => setVoiceEngine(voiceEngine === 'vosk' ? 'webspeech' : 'vosk')}
+            className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-colors ${
+              isDarkMode
+                ? 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            {voiceEngine === 'vosk' ? 'Vosk (Çevrimdışı)' : 'Tarayıcı (Web)'}
+          </button>
+        </div>
+
+        {voiceStatus && (
+          <p className={`mt-3 text-[11px] font-semibold leading-snug ${
+            voiceStatus.type === 'error'
+              ? (isDarkMode ? 'text-red-400' : 'text-red-600')
+              : (isDarkMode ? 'text-blue-400' : 'text-blue-600')
+          }`}>
+            {voiceStatus.text}
+          </p>
+        )}
       </div>
 
       <div className="mt-8 grid grid-cols-3 gap-4 text-center">
@@ -723,9 +947,14 @@ export default function App() {
         </div>
         <div>
           <p className={`text-[10px] font-bold uppercase tracking-widest mb-2 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>Duraklat</p>
-          <span className={`px-3 py-1 border rounded-lg text-xs font-bold shadow-sm ${
-            isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'
-          }`}>"Dur"</span>
+          <div className="flex flex-wrap justify-center gap-1.5">
+            <span className={`px-3 py-1 border rounded-lg text-xs font-bold shadow-sm ${
+              isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'
+            }`}>"Dur"</span>
+            <span className={`px-3 py-1 border rounded-lg text-xs font-bold shadow-sm ${
+              isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'
+            }`}>"Çözdüm"</span>
+          </div>
         </div>
         <div>
           <p className={`text-[10px] font-bold uppercase tracking-widest mb-2 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>Bitir</p>
@@ -734,7 +963,9 @@ export default function App() {
           }`}>"Tamam"</span>
         </div>
       </div>
-    </ViewContainer>
+        </ViewContainer>
+      </div>
+    </>
   );
 
   const renderHistory = () => (
@@ -1088,6 +1319,11 @@ export default function App() {
     setSelectedGrade(null);
     setSelectedSubject(null);
     setHistoryList([]);
+    setLaps([]);
+    setTime(0);
+    setIsActive(false);
+    setSessionStartTime(null);
+    setSessionTotalMs(0);
     setRegistrationName('');
     setCurrentView('USER_REGISTRATION');
     setIsProfileMenuOpen(false);
@@ -1099,11 +1335,13 @@ export default function App() {
     setLaps([]);
     setTime(0);
     setIsActive(false);
+    setSessionStartTime(null);
+    setSessionTotalMs(0);
     setIsProfileMenuOpen(false);
   };
 
   return (
-    <div className={`relative min-h-screen transition-colors duration-500 ${isDarkMode ? 'bg-slate-950 text-slate-100' : 'bg-surface-bg text-slate-900'}`}>
+    <div className={`relative min-h-screen transition-colors duration-500 ${currentView === 'TIMER' ? 'timer-active' : ''} ${isDarkMode ? 'bg-slate-950 text-slate-100' : 'bg-surface-bg text-slate-900'}`}>
       <AnimatePresence mode="wait">
         {currentView === 'USER_REGISTRATION' && (
           <motion.div key="registration" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
@@ -1184,7 +1422,7 @@ export default function App() {
       </AnimatePresence>
 
       {/* Top App Bar */}
-      <header className={`fixed top-0 left-0 w-full h-20 backdrop-blur-md z-[55] px-6 flex items-center justify-between border-b transition-colors ${
+      <header className={`mobile-landscape-hide fixed top-0 left-0 w-full h-20 backdrop-blur-md z-[55] px-6 flex items-center justify-between border-b transition-colors ${
         isDarkMode ? 'bg-slate-950/80 border-slate-800' : 'bg-white/80 border-slate-50'
       }`}>
         <div className="flex items-center gap-4">
@@ -1343,7 +1581,7 @@ export default function App() {
       {/* Main View Transition */}
       <AnimatePresence mode="wait">
         {currentView === 'TIMER' && (
-          <motion.div key="timer" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}>
+          <motion.div key="timer" className="timer-motion-wrapper" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}>
             {renderTimer()}
           </motion.div>
         )}
@@ -1360,7 +1598,7 @@ export default function App() {
       </AnimatePresence>
 
       {/* Bottom Nav Bar */}
-      <nav className={`fixed bottom-0 left-0 w-full h-24 backdrop-blur-md z-40 px-8 flex items-center justify-around border-t shadow-nav rounded-t-[32px] transition-colors ${
+      <nav className={`mobile-landscape-hide fixed bottom-0 left-0 w-full h-24 backdrop-blur-md z-40 px-8 flex items-center justify-around border-t shadow-nav rounded-t-[32px] transition-colors ${
         isDarkMode ? 'bg-slate-950/90 border-slate-800 shadow-slate-950/50' : 'bg-white/90 border-slate-100 shadow-nav'
       }`}>
         <button 
@@ -1409,7 +1647,7 @@ export default function App() {
   )}
 
       {/* Decorative Background Elements */}
-      <div className="fixed inset-0 -z-50 pointer-events-none overflow-hidden">
+      <div className="mobile-landscape-hide fixed inset-0 -z-50 pointer-events-none overflow-hidden">
         <div className={`absolute top-[-10%] right-[-5%] w-96 h-96 rounded-full blur-3xl opacity-50 transition-colors ${
           isDarkMode ? 'bg-blue-900/20' : 'bg-blue-100/40'
         }`}></div>
