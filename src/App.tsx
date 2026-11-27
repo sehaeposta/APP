@@ -31,7 +31,9 @@ import {
   Moon,
   User,
   Palette,
-  Sun
+  Sun,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { BarChart, Bar, XAxis, ResponsiveContainer, Cell, LabelList } from 'recharts';
 import {
@@ -80,6 +82,44 @@ const ViewContainer = ({ children, isDarkMode }: { children: React.ReactNode, is
   </motion.div>
 );
 
+// Fixed per-character slots eliminate horizontal digit jitter while the stopwatch runs.
+const FixedStopwatchDigits = ({
+  main,
+  sub,
+  mainClassName,
+  subClassName,
+  className = '',
+}: {
+  main: string;
+  sub: string;
+  mainClassName: string;
+  subClassName: string;
+  className?: string;
+}) => {
+  const renderChars = (text: string) =>
+    Array.from(text).map((char, idx) => (
+      <span
+        key={idx}
+        className={`inline-flex justify-center shrink-0 ${
+          char === ':' ? 'w-[0.28em]' : char === '.' ? 'w-[0.24em]' : 'w-[1ch]'
+        }`}
+      >
+        {char}
+      </span>
+    ));
+
+  return (
+    <div className={`flex items-baseline justify-center tabular-nums tracking-normal [font-kerning:none] select-none ${className}`}>
+      <span className={`inline-flex items-baseline ${mainClassName}`}>
+        {renderChars(main)}
+      </span>
+      <span className={`inline-flex items-baseline ${subClassName}`}>
+        {renderChars(sub)}
+      </span>
+    </div>
+  );
+};
+
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(() => {
     const saved = localStorage.getItem('studyflow_user');
@@ -96,6 +136,14 @@ export default function App() {
     return saved ? parseInt(saved, 10) : 20;
   });
   const [showMaxTime, setShowMaxTime] = useState(false);
+  const [showQuestionCount, setShowQuestionCount] = useState<boolean>(() => {
+    const saved = localStorage.getItem('studyflow_show_question_count');
+    return saved !== null ? saved === 'true' : true;
+  });
+
+  useEffect(() => {
+    localStorage.setItem('studyflow_show_question_count', showQuestionCount.toString());
+  }, [showQuestionCount]);
 
   const [selectedGrade, setSelectedGrade] = useState<number | null>(() => {
     const saved = localStorage.getItem('studyflow_grade');
@@ -881,6 +929,29 @@ export default function App() {
     );
   };
 
+  const renderQuestionCountBadge = (variant: 'card' | 'landscape') => {
+    if (!showQuestionCount) return null;
+    const isLandscape = variant === 'landscape';
+
+    return (
+      <div
+        aria-label={`Çözülen soru sayısı: ${laps.length}`}
+        className={`pointer-events-none absolute z-20 flex items-baseline gap-1 tabular-nums select-none ${
+          isLandscape
+            ? 'top-[clamp(0.75rem,4.5dvh,1.75rem)] right-[clamp(1rem,4vw,2rem)]'
+            : 'top-6 right-7'
+        } ${isDarkMode ? 'text-slate-600' : 'text-slate-300'}`}
+      >
+        <span className={`font-bold leading-none ${isLandscape ? 'text-xl' : 'text-lg'}`}>
+          {laps.length}
+        </span>
+        <span className={`font-bold uppercase tracking-wider leading-none ${isLandscape ? 'text-[10px]' : 'text-[9px]'}`}>
+          Soru
+        </span>
+      </div>
+    );
+  };
+
   const renderTimer = () => (
     <>
       <div
@@ -899,23 +970,24 @@ export default function App() {
         }`}
       >
         {renderDialCounters('landscape')}
-        <div className="flex items-baseline justify-center tabular-nums px-4">
-          <span className="landscape-stopwatch-main font-bold tracking-tighter leading-none">
-            {timeDisplay.main}
-          </span>
-          <span className={`landscape-stopwatch-sub font-bold ml-1.5 leading-none ${
+        {renderQuestionCountBadge('landscape')}
+        <FixedStopwatchDigits
+          main={timeDisplay.main}
+          sub={timeDisplay.sub}
+          className="px-4"
+          mainClassName="landscape-stopwatch-main font-bold leading-none"
+          subClassName={`landscape-stopwatch-sub font-bold ml-1.5 leading-none ${
             isDarkMode ? 'text-slate-500' : 'text-slate-400'
-          }`}>
-            {timeDisplay.sub}
-          </span>
-        </div>
+          }`}
+        />
       </div>
 
       <div className="mobile-landscape-hide">
         <ViewContainer isDarkMode={isDarkMode}>
-          <div className={`rounded-[40px] p-8 shadow-timer border flex flex-col items-center transition-colors ${
+          <div className={`relative rounded-[40px] p-8 shadow-timer border flex flex-col items-center transition-colors ${
             isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-blue-50'
           }`}>
+        {renderQuestionCountBadge('card')}
         <div className="relative w-64 h-64 flex items-center justify-center mb-10">
           <svg className="absolute inset-0 w-full h-full -rotate-90">
             <circle
@@ -940,10 +1012,13 @@ export default function App() {
               strokeLinecap="round"
             />
           </svg>
-          <div className="flex items-baseline relative z-10">
-            <span className={`text-7xl font-bold tracking-tighter ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{timeDisplay.main}</span>
-            <span className={`text-2xl font-bold ml-1 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>{timeDisplay.sub}</span>
-          </div>
+          <FixedStopwatchDigits
+            main={timeDisplay.main}
+            sub={timeDisplay.sub}
+            className="relative z-10"
+            mainClassName={`text-6xl sm:text-7xl font-bold leading-none ${isDarkMode ? 'text-white' : 'text-slate-900'}`}
+            subClassName={`text-xl sm:text-2xl font-bold ml-1 leading-none ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}
+          />
           {renderDialCounters('dial')}
         </div>
 
@@ -1563,14 +1638,36 @@ export default function App() {
                   initial={{ opacity: 0, scale: 0.95, y: 10 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.95, y: 10 }}
-                  className={`absolute right-0 mt-3 w-56 rounded-2xl shadow-2xl border p-2 z-20 transition-colors ${
+                  className={`absolute right-0 mt-3 w-64 rounded-2xl shadow-2xl border p-2 z-20 transition-colors ${
                     isDarkMode ? 'bg-slate-900 border-slate-800 shadow-slate-950/50' : 'bg-white border-slate-100'
                   }`}
                 >
                   <div className={`p-3 border-b mb-1 ${isDarkMode ? 'border-slate-800' : 'border-slate-50'}`}>
-                    <p className={`text-xs font-bold uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>PROFIL</p>
+                    <p className={`text-xs font-bold uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>PROFİL VE AYARLAR</p>
                     <p className={`font-bold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{user?.name}</p>
                   </div>
+                  <button
+                    onClick={() => setShowQuestionCount((prev) => !prev)}
+                    className={`w-full flex items-center justify-between gap-2 p-3 text-sm font-bold rounded-xl transition-all ${
+                      isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="flex items-center gap-3">
+                      {showQuestionCount ? (
+                        <Eye size={18} className="text-blue-500" />
+                      ) : (
+                        <EyeOff size={18} className="text-slate-400" />
+                      )}
+                      <span>Soru Sayısı</span>
+                    </span>
+                    <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                      showQuestionCount
+                        ? (isDarkMode ? 'bg-blue-900/50 text-blue-300' : 'bg-blue-50 text-blue-600')
+                        : (isDarkMode ? 'bg-slate-800 text-slate-400' : 'bg-slate-100 text-slate-500')
+                    }`}>
+                      {showQuestionCount ? 'Göster' : 'Gizli'}
+                    </span>
+                  </button>
                   <button 
                     onClick={() => {
                       setIsGoalModalOpen(true);
