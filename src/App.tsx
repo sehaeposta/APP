@@ -46,6 +46,11 @@ import {
   stopVoskVoiceListening,
   subscribeVoskModelReady,
 } from './utils/voiceCommands';
+import {
+  applyPwaUpdate,
+  dismissPwaUpdate,
+  subscribePwaUpdate,
+} from './utils/pwaUpdate';
 
 // --- Types ---
 type View = 'TIMER' | 'HISTORY' | 'STATS' | 'GRADE_SELECT' | 'SUBJECT_SELECT' | 'USER_REGISTRATION';
@@ -210,6 +215,9 @@ export default function App() {
   const [startX, setStartX] = useState(0);
   const [scrollLeftState, setScrollLeftState] = useState(0);
   const [wakeLock, setWakeLock] = useState<any>(null);
+  const [isUpdateReady, setIsUpdateReady] = useState(false);
+
+  useEffect(() => subscribePwaUpdate(setIsUpdateReady), []);
 
   // --- Persistence ---
   const saveStats = (history: HistoryItem[]) => {
@@ -1858,6 +1866,37 @@ export default function App() {
           isDarkMode ? 'bg-blue-900/10' : 'bg-blue-50/60'
         }`}></div>
       </div>
+
+      {/* Controlled PWA Update Toast */}
+      {isUpdateReady && !isActive && (
+        <div
+          role="status"
+          className={`mobile-landscape-hide fixed left-1/2 -translate-x-1/2 z-[65] flex items-center gap-3 px-4 py-2.5 rounded-full border shadow-xl backdrop-blur-md transition-colors ${
+            ['TIMER', 'HISTORY', 'STATS'].includes(currentView) ? 'bottom-28' : 'bottom-6'
+          } ${
+            isDarkMode
+              ? 'bg-slate-900/95 border-slate-700 text-slate-100'
+              : 'bg-white/95 border-blue-100 text-slate-800'
+          }`}
+        >
+          <span className="text-xs font-bold whitespace-nowrap">Yeni sürüm hazır</span>
+          <button
+            onClick={() => void applyPwaUpdate()}
+            className="px-3 py-1 rounded-full bg-blue-600 text-white text-xs font-bold hover:bg-blue-700 active:scale-95 transition-all whitespace-nowrap"
+          >
+            Güncelle
+          </button>
+          <button
+            onClick={dismissPwaUpdate}
+            aria-label="Güncelleme bildirimini kapat"
+            className={`px-1.5 text-sm font-bold leading-none ${
+              isDarkMode ? 'text-slate-400 hover:text-slate-200' : 'text-slate-400 hover:text-slate-600'
+            }`}
+          >
+            ×
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -11,7 +11,7 @@ export default defineConfig(({ mode }) => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         workbox: {
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globIgnores: ['models/**'],
