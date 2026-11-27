@@ -209,8 +209,141 @@ async function requestMicrophoneStream(): Promise<MediaStream> {
   return navigator.mediaDevices.getUserMedia({ audio: VOICE_AUDIO_CONSTRAINTS, video: false });
 }
 
+const VOSK_IDBFS_DB_NAME = '/vosk';
+const VOSK_IDBFS_STORE_NAME = 'FILE_DATA';
+const VOSK_MODEL_MARKER_KEY = `${VOSK_IDBFS_DB_NAME}/${VOSK_MODEL_URL.replace(/[\W]/g, '_')}/extracted.ok`;
+const VOSK_CACHED_URL_STORAGE_KEY = 'studyflow_vosk_cached_url';
+
+export type VoskCacheState = 'checking' | 'not-cached' | 'cached-loading' | 'ready';
+
+const modelReadyListeners = new Set<() => void>();
+let preloadPromise: Promise<boolean> | null = null;
+
 export function isVoskModelCached(): boolean {
   return cachedModel !== null && cachedModel.ready;
+}
+
+export function subscribeVoskModelReady(listener: () => void): () => void {
+  modelReadyListeners.add(listener);
+  if (isVoskModelCached()) {
+    listener();
+  }
+  return () => {
+    modelReadyListeners.delete(listener);
+  };
+}
+
+function markVoskModelReady(): void {
+  try {
+    localStorage.setItem(VOSK_CACHED_URL_STORAGE_KEY, VOSK_MODEL_URL);
+  } catch {
+    // Ignore storage quota errors
+  }
+  if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+    void navigator.storage.persist().catch(() => {});
+  }
+  modelReadyListeners.forEach((listener) => listener());
+}
+
+export async function hasVoskPersistentCache(): Promise<boolean> {
+  if (isVoskModelCached()) return true;
+  if (typeof indexedDB === 'undefined') return false;
+
+  try {
+    if (typeof indexedDB.databases === 'function') {
+      const dbs = await indexedDB.databases();
+      if (!dbs.some((db) => db.name === VOSK_IDBFS_DB_NAME)) {
+        return false;
+      }
+    } else if (
+      typeof localStorage === 'undefined' ||
+      localStorage.getItem(VOSK_CACHED_URL_STORAGE_KEY) !== VOSK_MODEL_URL
+    ) {
+      return false;
+    }
+
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+
+      const req = indexedDB.open(VOSK_IDBFS_DB_NAME);
+      req.onupgradeneeded = () => {
+        // Avoid creating an empty /vosk DB before Emscripten IDBFS initializes FILE_DATA.
+        try {
+          req.transaction?.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        done(false);
+      };
+      req.onerror = () => done(false);
+      req.onblocked = () => done(false);
+      req.onsuccess = () => {
+        const db = req.result;
+        const finish = (value: boolean) => {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors
+          }
+          done(value);
+        };
+        try {
+          if (!db.objectStoreNames.contains(VOSK_IDBFS_STORE_NAME)) {
+            finish(false);
+            return;
+          }
+          const tx = db.transaction([VOSK_IDBFS_STORE_NAME], 'readonly');
+          const countReq = tx.objectStore(VOSK_IDBFS_STORE_NAME).count(VOSK_MODEL_MARKER_KEY);
+          countReq.onsuccess = () => finish((countReq.result ?? 0) > 0);
+          countReq.onerror = () => finish(false);
+        } catch {
+          finish(false);
+        }
+      };
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function preloadCachedVoskModel(
+  onStateChange?: (state: VoskCacheState) => void
+): Promise<boolean> {
+  if (isVoskModelCached()) {
+    onStateChange?.('ready');
+    return true;
+  }
+
+  onStateChange?.('checking');
+  const hasCache = await hasVoskPersistentCache();
+  if (!hasCache) {
+    try {
+      localStorage.removeItem(VOSK_CACHED_URL_STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    onStateChange?.('not-cached');
+    return false;
+  }
+
+  onStateChange?.('cached-loading');
+  if (!preloadPromise) {
+    preloadPromise = loadVoskModel()
+      .then(() => true)
+      .catch(() => false)
+      .finally(() => {
+        preloadPromise = null;
+      });
+  }
+
+  const loaded = await preloadPromise;
+  onStateChange?.(loaded && isVoskModelCached() ? 'ready' : 'not-cached');
+  return loaded;
 }
 
 export async function loadVoskModel(): Promise<Model> {
@@ -259,6 +392,7 @@ export async function loadVoskModel(): Promise<Model> {
     });
 
     cachedModel = model;
+    markVoskModelReady();
     return model;
   })();
 
@@ -360,13 +494,22 @@ export async function startVoskVoiceListening(options: {
 
   let stream: MediaStream | null = null;
   try {
-    onStatus?.(
-      isVoskModelCached()
-        ? 'Vosk başlatılıyor...'
-        : 'Türkçe Vosk modeli hazırlanıyor (ilk sefer ~35 MB)...'
-    );
+    const micPromise = requestMicrophoneStream();
+    if (isVoskModelCached()) {
+      onStatus?.('Vosk başlatılıyor...');
+    } else {
+      onStatus?.('Vosk önbelleği kontrol ediliyor...');
+      void hasVoskPersistentCache().then((persisted) => {
+        if (sessionId !== activeSessionId || isVoskModelCached()) return;
+        onStatus?.(
+          persisted
+            ? 'Kayıtlı Türkçe Vosk modeli önbellekten yükleniyor...'
+            : 'Türkçe Vosk modeli indiriliyor (yalnızca ilk sefer ~35 MB)...'
+        );
+      });
+    }
 
-    const [micStream, model] = await Promise.all([requestMicrophoneStream(), loadVoskModel()]);
+    const [micStream, model] = await Promise.all([micPromise, loadVoskModel()]);
     stream = micStream;
 
     if (sessionId !== activeSessionId) {

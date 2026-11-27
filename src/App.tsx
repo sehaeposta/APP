@@ -37,8 +37,12 @@ import { BarChart, Bar, XAxis, ResponsiveContainer, Cell, LabelList } from 'rech
 import {
   VoiceActionCommand,
   VoiceEngineMode,
+  VoskCacheState,
+  isVoskModelCached,
+  preloadCachedVoskModel,
   startVoskVoiceListening,
   stopVoskVoiceListening,
+  subscribeVoskModelReady,
 } from './utils/voiceCommands';
 
 // --- Types ---
@@ -109,6 +113,45 @@ export default function App() {
   const [isVoiceMode, setIsVoiceMode] = useState(false);
   const [voiceEngine, setVoiceEngine] = useState<VoiceEngineMode>('vosk');
   const [voiceStatus, setVoiceStatus] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+  const [voskCacheState, setVoskCacheState] = useState<VoskCacheState>(() =>
+    isVoskModelCached() ? 'ready' : 'checking'
+  );
+
+  // Warm up the offline Vosk model from IndexedDB on startup only if already downloaded once.
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeVoskModelReady(() => {
+      if (active) setVoskCacheState('ready');
+    });
+
+    const startPreload = () => {
+      if (!active) return;
+      void preloadCachedVoskModel((nextState) => {
+        if (active) setVoskCacheState(nextState);
+      });
+    };
+
+    const idleWin = window as unknown as {
+      requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (typeof idleWin.requestIdleCallback === 'function') {
+      const idleId = idleWin.requestIdleCallback(startPreload, { timeout: 500 });
+      return () => {
+        active = false;
+        unsubscribe();
+        idleWin.cancelIdleCallback?.(idleId);
+      };
+    }
+
+    const timerId = window.setTimeout(startPreload, 250);
+    return () => {
+      active = false;
+      unsubscribe();
+      window.clearTimeout(timerId);
+    };
+  }, []);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
   const [isGoalModalOpen, setIsGoalModalOpen] = useState(false);
@@ -752,7 +795,10 @@ export default function App() {
           {currentSubjects.map((sub) => (
             <button
               key={sub.id}
-              onClick={() => setSelectedSubject(sub.name)}
+              onClick={() => {
+                setSelectedSubject(sub.name);
+                setCurrentView('TIMER');
+              }}
               className={`p-6 rounded-3xl border transition-all active:scale-95 flex flex-col items-center justify-center gap-4 ${
                 selectedSubject === sub.name
                   ? `bg-blue-600 border-blue-600 text-white shadow-xl ${isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-200'}`
@@ -768,17 +814,70 @@ export default function App() {
             </button>
           ))}
         </div>
+      </ViewContainer>
+    );
+  };
 
-        <button 
-          onClick={() => selectedSubject && setCurrentView('TIMER')}
-          disabled={!selectedSubject}
-          className={`w-full h-14 bg-blue-600 text-white font-bold rounded-full mt-10 flex items-center justify-center gap-2 shadow-xl disabled:opacity-50 hover:bg-blue-700 transition-all active:scale-95 ${
-            isDarkMode ? 'shadow-blue-950/40' : 'shadow-blue-200'
+  const renderDialCounters = (variant: 'dial' | 'landscape') => {
+    if (isActive) return null;
+
+    const isLandscape = variant === 'landscape';
+    const basePillClass = `pointer-events-none absolute flex items-center gap-1.5 rounded-full border tabular-nums ${
+      isLandscape ? 'px-4 py-1.5 shadow-sm' : 'px-3 py-1'
+    } ${
+      isDarkMode
+        ? isLandscape
+          ? 'bg-slate-900/90 border-slate-800'
+          : 'bg-slate-800 border-slate-700'
+        : isLandscape
+          ? 'bg-white border-slate-200/80'
+          : 'bg-slate-50 border-slate-100'
+    }`;
+
+    return (
+      <>
+        <div
+          aria-label="Toplam geçen süre"
+          className={`${basePillClass} ${
+            isLandscape ? 'top-[clamp(0.75rem,4.5dvh,1.75rem)]' : 'top-6'
           }`}
         >
-          Devam Et <ChevronRight size={20} />
-        </button>
-      </ViewContainer>
+          <span
+            className={`font-bold uppercase tracking-wider ${
+              isLandscape ? 'text-[11px]' : 'text-[9px]'
+            } ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}
+          >
+            TOPLAM
+          </span>
+          <span
+            className={`font-bold ${isLandscape ? 'text-xs' : 'text-[10px]'} ${
+              isDarkMode ? 'text-slate-300' : 'text-slate-600'
+            }`}
+          >
+            {sessionTotalDisplay.full}
+          </span>
+        </div>
+
+        <div
+          aria-label="Son tur süresi"
+          className={`${basePillClass} ${
+            isLandscape ? 'bottom-[clamp(0.75rem,4.5dvh,1.75rem)]' : 'bottom-6'
+          }`}
+        >
+          <span className={`font-bold ${isLandscape ? 'text-xs' : 'text-[10px]'} text-slate-400`}>
+            {lastLapDisplay ? lastLapDisplay.full : '00:00.00'}
+          </span>
+          {lastLap !== undefined && secondLastLap !== undefined && (
+            isBetterThanPrev ? (
+              <ArrowDown size={isLandscape ? 16 : 14} className="text-green-500 stroke-[3px]" />
+            ) : (
+              <motion.div animate={{ rotate: 180 }}>
+                <ArrowDown size={isLandscape ? 16 : 14} className="text-red-500 stroke-[3px]" />
+              </motion.div>
+            )
+          )}
+        </div>
+      </>
     );
   };
 
@@ -799,6 +898,7 @@ export default function App() {
           isDarkMode ? 'bg-slate-950 text-white' : 'bg-surface-bg text-slate-900'
         }`}
       >
+        {renderDialCounters('landscape')}
         <div className="flex items-baseline justify-center tabular-nums px-4">
           <span className="landscape-stopwatch-main font-bold tracking-tighter leading-none">
             {timeDisplay.main}
@@ -840,42 +940,11 @@ export default function App() {
               strokeLinecap="round"
             />
           </svg>
-          {!isActive && (
-            <div
-              aria-label="Toplam geçen süre"
-              className={`absolute top-6 flex items-center gap-1.5 px-3 py-1 rounded-full border tabular-nums ${
-                isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50 border-slate-100'
-              }`}
-            >
-              <span className={`text-[9px] font-bold uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
-                TOPLAM
-              </span>
-              <span className={`text-[10px] font-bold ${isDarkMode ? 'text-slate-300' : 'text-slate-600'}`}>
-                {sessionTotalDisplay.full}
-              </span>
-            </div>
-          )}
           <div className="flex items-baseline relative z-10">
             <span className={`text-7xl font-bold tracking-tighter ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{timeDisplay.main}</span>
             <span className={`text-2xl font-bold ml-1 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>{timeDisplay.sub}</span>
           </div>
-          {!isActive && (
-            <div
-              aria-label="Son tur süresi"
-              className={`absolute bottom-6 flex items-center gap-1.5 px-3 py-1 rounded-full border tabular-nums ${
-                isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50 border-slate-100'
-              }`}
-            >
-              <span className={`text-[10px] font-bold ${isDarkMode ? 'text-slate-400' : 'text-slate-400'}`}>
-                {lastLapDisplay ? lastLapDisplay.full : '00:00.00'}
-              </span>
-              {lastLap && secondLastLap && (
-                isBetterThanPrev 
-                  ? <ArrowDown size={14} className="text-green-500 stroke-[3px]" />
-                  : <motion.div animate={{ rotate: 180 }}><ArrowDown size={14} className="text-red-500 stroke-[3px]" /></motion.div>
-              )}
-            </div>
-          )}
+          {renderDialCounters('dial')}
         </div>
 
         <div className="w-full space-y-4">
@@ -924,7 +993,13 @@ export default function App() {
               <h3 className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Sesli Komut</h3>
               <p className={`text-xs ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
                 {voiceEngine === 'vosk'
-                  ? 'Vosk Türkçe • Çevrimdışı & Akıllı Filtre'
+                  ? voskCacheState === 'ready'
+                    ? 'Vosk Türkçe • Çevrimdışı model cihazda hazır'
+                    : voskCacheState === 'cached-loading'
+                      ? 'Vosk Türkçe • Kayıtlı model önbellekten hazırlanıyor...'
+                      : voskCacheState === 'not-cached'
+                        ? 'Vosk Türkçe • Çevrimdışı (ilk kullanım ~35 MB)'
+                        : 'Vosk Türkçe • Çevrimdışı & Akıllı Filtre'
                   : 'Tarayıcı Ses Tanıma • İnternetli'}
               </p>
             </div>
