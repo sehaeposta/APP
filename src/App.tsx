@@ -930,7 +930,7 @@ export default function App() {
   };
 
   const renderQuestionCountBadge = (variant: 'card' | 'landscape') => {
-    if (!showQuestionCount) return null;
+    if (isActive || !showQuestionCount) return null;
     const isLandscape = variant === 'landscape';
 
     return (
