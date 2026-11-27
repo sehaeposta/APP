@@ -5,6 +5,7 @@ export type VoiceActionCommand = 'basla' | 'cozdum' | 'tamam';
 
 const BASE_URL = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/';
 const VOSK_MODEL_URL = `${BASE_URL}models/vosk-model-small-tr-0.3.tar.gz`;
+const TARGET_SAMPLE_RATE = 16000;
 
 const VOICE_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
   echoCancellation: true,
@@ -12,6 +13,120 @@ const VOICE_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
   autoGainControl: true,
   channelCount: 1,
 };
+
+// Keep decoding constrained to commands, subjects, [unk], and common Turkish distractors
+// so WASM decoding finishes in a few milliseconds per chunk while absorbing non-command speech.
+const VOSK_GRAMMAR_WORDS = [
+  'başla',
+  'başlat',
+  'dur',
+  'durdur',
+  'çözdüm',
+  'çözüldü',
+  'çözdü',
+  'çözdün',
+  'tamam',
+  'bitir',
+  'bitti',
+  'türkçe',
+  'matematik',
+  'fen',
+  'bilimleri',
+  'inkılap',
+  'tarihi',
+  'din',
+  'kültürü',
+  'sosyal',
+  'bilgiler',
+  'fizik',
+  'kimya',
+  'biyoloji',
+  'ingilizce',
+  'durum',
+  'doğru',
+  'yanlış',
+  'soru',
+  'cevap',
+  'olur',
+  'oldu',
+  'tam',
+  'bir',
+  'iki',
+  'üç',
+  'bu',
+  'şu',
+  'o',
+  'ne',
+  'evet',
+  'hayır',
+  'değil',
+  'ama',
+  've',
+  'ile',
+  'için',
+  'gibi',
+  'kadar',
+  'çok',
+  'az',
+  'var',
+  'yok',
+  'şimdi',
+  'sonra',
+  'hadi',
+  'şey',
+  'yani',
+  'peki',
+  'lütfen',
+  'merhaba',
+  '[unk]',
+];
+
+const VOSK_GRAMMAR_JSON = JSON.stringify(VOSK_GRAMMAR_WORDS);
+
+function downsampleToTargetRate(
+  input: Float32Array,
+  sourceRate: number,
+  targetRate: number
+): Float32Array {
+  if (input.length === 0 || sourceRate <= 0) return new Float32Array(0);
+  if (sourceRate <= targetRate) return new Float32Array(input);
+
+  const ratio = sourceRate / targetRate;
+  const outLength = Math.floor(input.length / ratio);
+  if (outLength <= 0) return new Float32Array(0);
+
+  const result = new Float32Array(outLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < outLength) {
+    const nextOffsetBuffer = Math.min(input.length, Math.round((offsetResult + 1) * ratio));
+    let accum = 0;
+    let count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
+      accum += input[i];
+      count++;
+    }
+    result[offsetResult] =
+      count > 0 ? accum / count : input[Math.min(offsetBuffer, input.length - 1)];
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
+}
+
+function concatFloat32Arrays(arrays: Float32Array[]): Float32Array {
+  let totalLength = 0;
+  for (const arr of arrays) {
+    totalLength += arr.length;
+  }
+  const merged = new Float32Array(totalLength);
+  let offset = 0;
+  for (const arr of arrays) {
+    merged.set(arr, offset);
+    offset += arr.length;
+  }
+  return merged;
+}
 
 const COMMAND_WORD_TO_ACTION: Record<string, VoiceActionCommand> = {
   başla: 'basla',
@@ -270,16 +385,68 @@ export async function startVoskVoiceListening(options: {
       return;
     }
 
-    // Use open-vocabulary Turkish recognition rather than a closed grammar list so
-    // non-command speech and ambient noises are not force-mapped onto commands.
-    const recognizer = new model.KaldiRecognizer(audioContext.sampleRate);
+    const recognizerSampleRate =
+      audioContext.sampleRate >= TARGET_SAMPLE_RATE
+        ? TARGET_SAMPLE_RATE
+        : audioContext.sampleRate;
+    // Closed Turkish grammar with [unk] and common distractors keeps per-chunk WASM decoding
+    // under a few milliseconds while absorbing non-command speech instead of collapsing onto "dur".
+    const recognizer = new model.KaldiRecognizer(recognizerSampleRate, VOSK_GRAMMAR_JSON);
     recognizer.setWords(true);
 
     let pendingPartialWord: string | null = null;
     let utteranceTriggered = false;
+    const maxPendingSamples = recognizerSampleRate;
+    let inFlightChunks = 0;
+    let lastChunkSentAt = 0;
+    let pendingSamples: Float32Array[] = [];
+    let pendingSampleCount = 0;
+    let pendingFinalize = false;
+
+    const enqueuePending = (chunk: Float32Array) => {
+      if (chunk.length === 0) return;
+      pendingSamples.push(chunk);
+      pendingSampleCount += chunk.length;
+      while (pendingSampleCount > maxPendingSamples && pendingSamples.length > 1) {
+        const dropped = pendingSamples.shift();
+        if (dropped) {
+          pendingSampleCount -= dropped.length;
+        }
+      }
+    };
+
+    const flushAudioQueue = (forceFinalize = false) => {
+      if (sessionId !== activeSessionId || !activeRecognizer) return;
+      if (forceFinalize) {
+        pendingFinalize = true;
+      }
+      const now = Date.now();
+      if (inFlightChunks > 0 && now - lastChunkSentAt > 1500) {
+        inFlightChunks = 0;
+      }
+      if (inFlightChunks > 0) return;
+
+      if (pendingSamples.length > 0) {
+        const merged =
+          pendingSamples.length === 1 ? pendingSamples[0] : concatFloat32Arrays(pendingSamples);
+        pendingSamples = [];
+        pendingSampleCount = 0;
+        inFlightChunks += 1;
+        lastChunkSentAt = now;
+        activeRecognizer.acceptWaveformFloat(merged, recognizerSampleRate);
+        return;
+      }
+
+      if (pendingFinalize) {
+        pendingFinalize = false;
+        activeRecognizer.retrieveFinalResult();
+      }
+    };
 
     recognizer.on('partialresult', (message) => {
       if (sessionId !== activeSessionId || message.event !== 'partialresult') return;
+      inFlightChunks = Math.max(0, inFlightChunks - 1);
+      flushAudioQueue();
       if (utteranceTriggered) return;
 
       const tokens = normalizeTokens(message.result?.partial ?? '');
@@ -308,6 +475,8 @@ export async function startVoskVoiceListening(options: {
 
     recognizer.on('result', (message) => {
       if (sessionId !== activeSessionId || message.event !== 'result') return;
+      inFlightChunks = Math.max(0, inFlightChunks - 1);
+      flushAudioQueue();
       const wasTriggered = utteranceTriggered;
       utteranceTriggered = false;
       pendingPartialWord = null;
@@ -340,19 +509,21 @@ export async function startVoskVoiceListening(options: {
 
     recognizer.on('error', (message) => {
       if (sessionId !== activeSessionId) return;
+      inFlightChunks = Math.max(0, inFlightChunks - 1);
+      flushAudioQueue();
       if (message.event === 'error') {
         onError?.(message.error || 'Vosk ses tanıma hatası.');
       }
     });
 
     const source = audioContext.createMediaStreamSource(stream);
-    const bufferSize = audioContext.sampleRate <= 24000 ? 1024 : 2048;
+    const bufferSize = audioContext.sampleRate <= 24000 ? 2048 : 4096;
     const processor = audioContext.createScriptProcessor(bufferSize, 1, 1);
     const silentGain = audioContext.createGain();
     silentGain.gain.value = 0;
 
-    // Adaptive RMS voice-activity gate with a 4-chunk pre-roll buffer (~256ms) and
-    // fast 380ms hangover so partial/final results respond rapidly while rejecting noise.
+    // Adaptive RMS voice-activity gate with a 2-chunk pre-roll buffer (~170-256ms) and
+    // 380ms hangover so final results finalize rapidly while filtering ambient noise.
     const preRoll: Float32Array[] = [];
     let noiseFloorRms = 0.006;
     let lastSpeechAt = 0;
@@ -374,24 +545,27 @@ export async function startVoskVoiceListening(options: {
           lastSpeechAt = now;
           if (!gateOpen) {
             gateOpen = true;
+            pendingFinalize = false;
             for (const buffered of preRoll) {
-              activeRecognizer.acceptWaveformFloat(buffered, audioContext.sampleRate);
+              enqueuePending(buffered);
             }
             preRoll.length = 0;
           }
         }
 
+        const pcm = downsampleToTargetRate(input, audioContext.sampleRate, recognizerSampleRate);
         if (gateOpen) {
           if (now - lastSpeechAt <= 380) {
-            activeRecognizer.acceptWaveformFloat(input, audioContext.sampleRate);
+            enqueuePending(pcm);
+            flushAudioQueue();
           } else {
             gateOpen = false;
             pendingPartialWord = null;
-            activeRecognizer.retrieveFinalResult();
+            flushAudioQueue(true);
           }
         } else {
-          preRoll.push(new Float32Array(input));
-          if (preRoll.length > 4) {
+          preRoll.push(pcm);
+          if (preRoll.length > 2) {
             preRoll.shift();
           }
         }
