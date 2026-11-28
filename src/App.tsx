@@ -77,8 +77,28 @@ interface SessionLapItem {
 }
 
 const parseDisplayDurationMs = (timeStr: string): number => {
-  const [m, s] = (timeStr || '00:00').split(':').map(Number);
-  return ((Number.isFinite(m) ? m : 0) * 60 + (Number.isFinite(s) ? s : 0)) * 1000;
+  const parts = (timeStr || '00:00').split(':').map((part) => {
+    const num = Number(part);
+    return Number.isFinite(num) ? num : 0;
+  });
+  if (parts.length === 3) {
+    return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+  }
+  if (parts.length === 2) {
+    return (parts[0] * 60 + parts[1]) * 1000;
+  }
+  return 0;
+};
+
+const formatSessionDuration = (ms: number): string => {
+  const totalSeconds = Math.floor(Math.max(0, ms) / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+  }
+  return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
 };
 
 interface CompletedSessionSummary {
@@ -617,7 +637,7 @@ export default function App() {
     setSessionTotalMs(Date.now() - sessionStartTime);
     const interval = setInterval(() => {
       setSessionTotalMs(Date.now() - sessionStartTime);
-    }, 50);
+    }, 250);
 
     return () => clearInterval(interval);
   }, [sessionStartTime]);
@@ -670,13 +690,6 @@ export default function App() {
     }
   };
 
-  const formatMsToDisplay = (ms: number) => {
-    const totalSeconds = Math.floor(ms / 1000);
-    const m = Math.floor(totalSeconds / 60);
-    const s = totalSeconds % 60;
-    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-  };
-
   const handleComplete = () => {
     const { time: currentTime, laps: currentLaps, selectedSubject: currentSub } = stateRef.current;
     setIsActive(false);
@@ -710,7 +723,7 @@ export default function App() {
         questionNumber: subjectGroups[sub].questions,
         subject: sub,
         topic: 'Çalışma Oturumu',
-        time: formatMsToDisplay(subjectGroups[sub].totalTime),
+        time: formatSessionDuration(subjectGroups[sub].totalTime),
         date: 'Bugün',
         fullDate: new Date().toLocaleDateString('tr-TR'),
         timestamp: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
@@ -739,7 +752,7 @@ export default function App() {
   };
 
   const timeDisplay = formatTime(time);
-  const sessionTotalDisplay = formatTime(sessionTotalMs);
+  const sessionTotalFormatted = formatSessionDuration(sessionTotalMs);
   const lastLap = laps[0]?.time;
   const secondLastLap = laps[1]?.time;
   const isBetterThanPrev = (lastLap !== undefined && secondLastLap !== undefined) ? lastLap < secondLastLap : true;
@@ -956,7 +969,7 @@ export default function App() {
               isDarkMode ? 'text-slate-300' : 'text-slate-600'
             }`}
           >
-            {sessionTotalDisplay.full}
+            {sessionTotalFormatted}
           </span>
         </div>
 
@@ -1424,7 +1437,7 @@ export default function App() {
               <div className={`rounded-2xl p-3 text-center ${isDarkMode ? 'bg-slate-800' : 'bg-slate-50'}`}>
                 <p className={`text-[10px] font-bold mb-0.5 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>OTURUM TOPLAMI</p>
                 <p className={`text-base font-extrabold tabular-nums ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
-                  {formatTime(lastCompletedSession.totalTimeMs).full}
+                  {formatSessionDuration(lastCompletedSession.totalTimeMs)}
                 </p>
               </div>
               <div className={`rounded-2xl p-3 text-center ${isDarkMode ? 'bg-slate-800' : 'bg-slate-50'}`}>
