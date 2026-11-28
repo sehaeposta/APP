@@ -71,6 +71,22 @@ interface UserProfile {
   name: string;
 }
 
+interface SessionLapItem {
+  time: number;
+  subject: string;
+}
+
+const parseDisplayDurationMs = (timeStr: string): number => {
+  const [m, s] = (timeStr || '00:00').split(':').map(Number);
+  return ((Number.isFinite(m) ? m : 0) * 60 + (Number.isFinite(s) ? s : 0)) * 1000;
+};
+
+interface CompletedSessionSummary {
+  questions: SessionLapItem[];
+  totalTimeMs: number;
+  completedAt: string;
+}
+
 // --- Mock Data ---
 const HISTORY_DATA: HistoryItem[] = [];
 
@@ -273,9 +289,29 @@ export default function App() {
   const [registrationName, setRegistrationName] = useState('');
   const [time, setTime] = useState(0);
   const [isActive, setIsActive] = useState(false);
-  const [laps, setLaps] = useState<Array<{ time: number, subject: string }>>([]);
+  const [laps, setLaps] = useState<SessionLapItem[]>([]);
+  const [lastCompletedSession, setLastCompletedSession] = useState<CompletedSessionSummary | null>(() => {
+    try {
+      const saved = localStorage.getItem('studyflow_last_session');
+      return saved ? (JSON.parse(saved) as CompletedSessionSummary) : null;
+    } catch {
+      return null;
+    }
+  });
   const [sessionStartTime, setSessionStartTime] = useState<number | null>(null);
   const [sessionTotalMs, setSessionTotalMs] = useState(0);
+
+  useEffect(() => {
+    try {
+      if (lastCompletedSession) {
+        localStorage.setItem('studyflow_last_session', JSON.stringify(lastCompletedSession));
+      } else {
+        localStorage.removeItem('studyflow_last_session');
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [lastCompletedSession]);
   
   // Refs
   const startTimeRef = useRef<number>(0);
@@ -301,12 +337,13 @@ export default function App() {
     localStorage.setItem('studyflow_history', JSON.stringify(historyList));
   }, [historyList]);
   
-  const totalSolved = historyList.reduce((acc, curr) => acc + curr.questionNumber, 0);
-  
-  const totalTimeMs = historyList.reduce((acc, curr) => {
-    const [m, s] = curr.time.split(':').map(Number);
-    return acc + (m * 60 + s) * 1000;
-  }, 0);
+  const todayDateStr = new Date().toLocaleDateString('tr-TR');
+  const todayHistoryItems = historyList.filter((item) => item.fullDate === todayDateStr);
+  const todaySolved = todayHistoryItems.reduce((acc, curr) => acc + curr.questionNumber, 0);
+  const todayTimeMs = todayHistoryItems.reduce(
+    (acc, curr) => acc + parseDisplayDurationMs(curr.time),
+    0
+  );
 
   // Dynamic Subjects List based on Grade
   const getSubjects = () => {
@@ -649,6 +686,14 @@ export default function App() {
       : currentLaps;
     
     if (finalLaps.length > 0) {
+      const chronologicalQuestions = [...finalLaps].reverse();
+      const totalQuestionsTimeMs = chronologicalQuestions.reduce((acc, lap) => acc + lap.time, 0);
+      setLastCompletedSession({
+        questions: chronologicalQuestions,
+        totalTimeMs: totalQuestionsTimeMs,
+        completedAt: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
+      });
+
       // Group laps by subject
       const subjectGroups: { [key: string]: { totalTime: number, questions: number } } = {};
       
@@ -700,11 +745,12 @@ export default function App() {
   const isBetterThanPrev = (lastLap !== undefined && secondLastLap !== undefined) ? lastLap < secondLastLap : true;
   const lastLapDisplay = lastLap !== undefined ? formatTime(lastLap) : null;
 
-  const avgSpeedSeconds = totalSolved > 0 ? (totalTimeMs / totalSolved / 1000) : 0;
-  const totalHours = Math.floor(totalTimeMs / (1000 * 60 * 60));
-  const totalMinutes = Math.floor((totalTimeMs % (1000 * 60 * 60)) / (1000 * 60));
-  const avgMin = Math.floor(avgSpeedSeconds / 60);
-  const avgSec = Math.floor(avgSpeedSeconds % 60);
+  const todayAvgSpeedSeconds = todaySolved > 0 ? todayTimeMs / todaySolved / 1000 : 0;
+  const todayHours = Math.floor(todayTimeMs / (1000 * 60 * 60));
+  const todayMinutes = Math.floor((todayTimeMs % (1000 * 60 * 60)) / (1000 * 60));
+  const todaySeconds = Math.floor((todayTimeMs % (1000 * 60)) / 1000);
+  const todayAvgMin = Math.floor(todayAvgSpeedSeconds / 60);
+  const todayAvgSec = Math.floor(todayAvgSpeedSeconds % 60);
 
   // --- RENDERING VIEWS ---
 
@@ -1226,11 +1272,11 @@ export default function App() {
       : historyList.filter(item => item.subject === activeStatSubject);
       
     const subjectTotalSolved = filteredHistory.reduce((acc, curr) => acc + curr.questionNumber, 0);
-    const subjectTotalTimeMs = filteredHistory.reduce((acc, curr) => {
-      const [m, s] = curr.time.split(':').map(Number);
-      return acc + (m * 60 + s) * 1000;
-    }, 0);
-    
+    const subjectTotalTimeMs = filteredHistory.reduce(
+      (acc, curr) => acc + parseDisplayDurationMs(curr.time),
+      0
+    );
+
     const subjectAvgSpeedSeconds = subjectTotalSolved > 0 ? (subjectTotalTimeMs / subjectTotalSolved / 1000) : 0;
     const sAvgMin = Math.floor(subjectAvgSpeedSeconds / 60);
     const sAvgSec = Math.floor(subjectAvgSpeedSeconds % 60);
@@ -1238,10 +1284,7 @@ export default function App() {
     const dailyStats = Array.from(new Set(historyList.map(h => h.fullDate))).map(date => {
       const items = historyList.filter(h => h.fullDate === date);
       const questions = items.reduce((sum, item) => sum + item.questionNumber, 0);
-      const timeMs = items.reduce((sum, item) => {
-        const [m, s] = item.time.split(':').map(Number);
-        return sum + (m * 60 + s) * 1000;
-      }, 0);
+      const timeMs = items.reduce((sum, item) => sum + parseDisplayDurationMs(item.time), 0);
       return { date, questions, timeMs };
     });
 
@@ -1305,39 +1348,136 @@ export default function App() {
       }
     };
 
+    const safeGoal = Math.max(1, dailyGoal);
+    const goalRatio = Math.min(1, todaySolved / safeGoal);
+    const goalPercent = Math.min(100, Math.round((todaySolved / safeGoal) * 100));
+    const compactRingRadius = 26;
+    const compactRingCircumference = 2 * Math.PI * compactRingRadius;
+    const todayTotalLabel =
+      todayHours > 0
+        ? `${todayHours}s ${todayMinutes}dk`
+        : todayMinutes > 0
+          ? `${todayMinutes}dk ${todaySeconds}sn`
+          : `${todaySeconds}sn`;
+    const todayAvgLabel =
+      todayAvgMin > 0 ? `${todayAvgMin}dk ${todayAvgSec}sn` : `${todayAvgSec}sn`;
+
     return (
       <ViewContainer isDarkMode={isDarkMode}>
-      <div className={`rounded-[40px] p-8 border flex flex-col items-center mb-8 transition-colors ${
+      <div className={`rounded-[36px] p-6 sm:p-7 border mb-4 transition-colors ${
         isDarkMode ? 'bg-slate-900 border-slate-800 shadow-slate-950/50' : 'bg-white border-blue-50 shadow-timer'
       }`}>
-        <span className={`text-[10px] font-bold tracking-widest uppercase mb-4 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>GÜNLÜK HEDEF</span>
-        <h2 className={`text-2xl font-bold mb-8 text-center ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
-          {totalSolved % dailyGoal}/{dailyGoal} soru çözüldü
-        </h2>
-        
-        <div className="relative w-44 h-44 flex items-center justify-center mb-8">
-          <svg className="absolute inset-0 w-full h-full -rotate-90">
-            <circle cx="88" cy="88" r="80" fill="none" stroke={isDarkMode ? '#1e293b' : '#f8fafc'} strokeWidth="10" />
-            <circle 
-              cx="88" cy="88" r="80" fill="none" stroke="#2563eb" strokeWidth="10" 
-              strokeDasharray="502" strokeDashoffset={502 * (1 - (totalSolved % dailyGoal) / dailyGoal)} strokeLinecap="round" 
-            />
-          </svg>
-          <div className="text-center">
-            <p className="text-4xl font-extrabold text-blue-600 leading-none">{Math.round(((totalSolved % dailyGoal) / dailyGoal) * 100)}%</p>
-            <p className={`text-[10px] font-bold mt-1 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>TAMAMLANDI</p>
+        <div className="flex items-start justify-between gap-3 mb-4">
+          <div>
+            <span className={`text-[10px] font-bold tracking-widest uppercase ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+              {lastCompletedSession ? `SON ÇALIŞMA • ${lastCompletedSession.completedAt}` : 'SON ÇALIŞMA'}
+            </span>
+            <h2 className={`text-xl font-extrabold mt-0.5 ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+              Soru Çözüm Süreleri
+            </h2>
           </div>
+          {lastCompletedSession && lastCompletedSession.questions.length > 0 && (
+            <span className={`px-3 py-1 rounded-full text-xs font-bold shrink-0 ${
+              isDarkMode ? 'bg-blue-950/60 text-blue-400' : 'bg-blue-50 text-blue-600'
+            }`}>
+              {lastCompletedSession.questions.length} Soru
+            </span>
+          )}
         </div>
 
-        <div className="grid grid-cols-2 gap-4 w-full">
-          <div className={`rounded-2xl p-4 text-center ${isDarkMode ? 'bg-slate-800' : 'bg-slate-50'}`}>
-            <p className={`text-[10px] font-bold mb-1 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>TOPLAM SÜRE</p>
-            <p className={`text-xl font-extrabold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{totalHours}s {totalMinutes}dk</p>
+        {lastCompletedSession && lastCompletedSession.questions.length > 0 ? (
+          <>
+            <div className="space-y-2 max-h-64 overflow-y-auto no-scrollbar mb-4">
+              {lastCompletedSession.questions.map((question, idx) => {
+                const duration = formatTime(question.time);
+                return (
+                  <div
+                    key={`${idx}-${question.subject}`}
+                    className={`flex items-center justify-between px-3.5 py-2.5 rounded-2xl border transition-colors ${
+                      isDarkMode ? 'bg-slate-800/70 border-slate-700/70' : 'bg-slate-50/80 border-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-extrabold shrink-0 ${
+                        isDarkMode ? 'bg-blue-950 text-blue-400' : 'bg-blue-100/80 text-blue-600'
+                      }`}>
+                        {idx + 1}
+                      </span>
+                      <div className="min-w-0">
+                        <p className={`text-sm font-bold leading-tight ${isDarkMode ? 'text-slate-100' : 'text-slate-800'}`}>
+                          {idx + 1}. Soru
+                        </p>
+                        <p className={`text-[10px] font-bold uppercase tracking-wider truncate ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+                          {question.subject}
+                        </p>
+                      </div>
+                    </div>
+                    <span className={`text-sm font-extrabold tabular-nums shrink-0 ${isDarkMode ? 'text-blue-400' : 'text-blue-600'}`}>
+                      {duration.full}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 w-full">
+              <div className={`rounded-2xl p-3 text-center ${isDarkMode ? 'bg-slate-800' : 'bg-slate-50'}`}>
+                <p className={`text-[10px] font-bold mb-0.5 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>OTURUM TOPLAMI</p>
+                <p className={`text-base font-extrabold tabular-nums ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
+                  {formatTime(lastCompletedSession.totalTimeMs).full}
+                </p>
+              </div>
+              <div className={`rounded-2xl p-3 text-center ${isDarkMode ? 'bg-slate-800' : 'bg-slate-50'}`}>
+                <p className={`text-[10px] font-bold mb-0.5 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>ORTALAMA SORU</p>
+                <p className={`text-base font-extrabold tabular-nums ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>
+                  {formatTime(Math.round(lastCompletedSession.totalTimeMs / lastCompletedSession.questions.length)).full}
+                </p>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className={`rounded-2xl p-5 text-center border border-dashed ${
+            isDarkMode ? 'border-slate-800 bg-slate-800/30 text-slate-400' : 'border-slate-200 bg-slate-50/60 text-slate-500'
+          }`}>
+            <p className="text-xs font-semibold leading-relaxed">
+              Henüz tamamlanmış oturum yok. Çalışmayı tamamladığınızda her sorunun çözüm süresi burada listelenir.
+            </p>
           </div>
-          <div className={`rounded-2xl p-4 text-center ${isDarkMode ? 'bg-slate-800' : 'bg-slate-50'}`}>
-            <p className={`text-[10px] font-bold mb-1 uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>ORTALAMA HIZ</p>
-            <p className={`text-xl font-extrabold ${isDarkMode ? 'text-slate-100' : 'text-slate-900'}`}>{avgMin}dk {avgSec}sn</p>
-          </div>
+        )}
+      </div>
+
+      {/* Compact Daily Goal Card below the question duration list */}
+      <div className={`rounded-3xl p-4 sm:p-5 border flex items-center gap-4 mb-8 transition-colors ${
+        isDarkMode ? 'bg-slate-900 border-slate-800 shadow-none' : 'bg-white border-blue-50 shadow-sm'
+      }`}>
+        <div className="relative w-16 h-16 flex items-center justify-center shrink-0">
+          <svg className="absolute inset-0 w-full h-full -rotate-90" viewBox="0 0 64 64">
+            <circle cx="32" cy="32" r={compactRingRadius} fill="none" stroke={isDarkMode ? '#1e293b' : '#f1f5f9'} strokeWidth="6" />
+            <circle
+              cx="32"
+              cy="32"
+              r={compactRingRadius}
+              fill="none"
+              stroke="#2563eb"
+              strokeWidth="6"
+              strokeDasharray={compactRingCircumference}
+              strokeDashoffset={compactRingCircumference * (1 - goalRatio)}
+              strokeLinecap="round"
+            />
+          </svg>
+          <span className="text-[11px] font-extrabold text-blue-600 leading-none">{goalPercent}%</span>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <span className={`text-[10px] font-bold tracking-widest uppercase block ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+            GÜNLÜK HEDEF
+          </span>
+          <h3 className={`text-base font-extrabold leading-tight truncate ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+            {todaySolved}/{dailyGoal} soru çözüldü
+          </h3>
+          <p className={`text-[11px] font-semibold mt-1 truncate ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+            Bugün {todayTotalLabel} • Ort. {todayAvgLabel}
+          </p>
         </div>
       </div>
 
@@ -1504,10 +1644,12 @@ export default function App() {
     localStorage.removeItem('studyflow_grade');
     localStorage.removeItem('studyflow_goal');
     localStorage.removeItem('studyflow_history');
+    localStorage.removeItem('studyflow_last_session');
     setUser(null);
     setSelectedGrade(null);
     setSelectedSubject(null);
     setHistoryList([]);
+    setLastCompletedSession(null);
     setLaps([]);
     setTime(0);
     setIsActive(false);
@@ -1520,7 +1662,9 @@ export default function App() {
 
   const handleResetData = () => {
     localStorage.removeItem('studyflow_history');
+    localStorage.removeItem('studyflow_last_session');
     setHistoryList([]);
+    setLastCompletedSession(null);
     setLaps([]);
     setTime(0);
     setIsActive(false);
